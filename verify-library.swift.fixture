@@ -1,0 +1,30 @@
+import Cocoa
+let app = NSApplication.shared
+let location = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+defer { try? FileManager.default.removeItem(at: location) }
+let url = location.appendingPathComponent("library.json")
+var library = try ProjectLibrary.load(from: url)
+precondition(library.pins.isEmpty && library.checkpoints.isEmpty)
+let samples = [AnswerPin(project:"Beta",source:"Claude",link:"https://claude.ai/chat/example",quote:"Try the smaller pilot."),
+               AnswerPin(project:"Beta",source:"Desktop",link:nil,quote:"Start at full scale.")]
+library.pins = samples
+library.checkpoints = [Checkpoint(project:"Beta",nextStep:"Verify costs",draft:"What is the budget?",recipients:["Grok"],pages:["Grok":"https://grok.com/"],saved:Date())]
+try library.save(to:url)
+let loaded = try ProjectLibrary.load(from:url)
+precondition(loaded.pins[1].link == nil && loaded.checkpoints[0].recipients == ["Grok"] && loaded.checkpoints[0].draft == "What is the budget?")
+let left = AnswerColumn(pins:loaded.pins,index:0)
+let right = AnswerColumn(pins:loaded.pins,index:1)
+let cols = NSStackView(views:[left,right])
+cols.distribution = .fillEqually
+cols.alignment = .height
+cols.frame = NSRect(x:0,y:0,width:720,height:265)
+let alert = NSAlert()
+alert.accessoryView = cols
+alert.layout()
+cols.layoutSubtreeIfNeeded()
+precondition(left.frame.width > 100 && right.frame.width > 100)
+precondition(left.editor.string == samples[0].quote && right.editor.string == samples[1].quote)
+left.picker.selectItem(at:1)
+left.refresh()
+precondition(left.editor.string == samples[1].quote)
+print("Verified saved answers, checkpoints and side-by-side board rendering.")

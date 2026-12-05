@@ -30,6 +30,13 @@ jobs:
           guard visible else { fatalError("Relay did not show its main window") }
           print("Verified visible Relay window.")
           SWIFT
+      - name: Verify answer board and checkpoints
+        run: |
+          echo 'import Cocoa' > /tmp/library-types.swift
+          sed -n '/^struct AnswerPin:/,/^struct Service {/p' Relay.swift | sed '$d' >> /tmp/library-types.swift
+          cat verify-library.swift.fixture /dev/null > /tmp/main.swift
+          swiftc -swift-version 5 /tmp/library-types.swift /tmp/main.swift -o /tmp/library-check
+          /tmp/library-check
       - name: Package tested application
         run: |
           uname -m
