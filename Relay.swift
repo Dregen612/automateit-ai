@@ -1627,7 +1627,8 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
             }
             do {
                 let delivery = try await panes[3].submit(prompt, expected: url, command: true)
-                guard ivySession == id, currentProject == project, ivyChat == url else { return }
+                guard ivySession == id else { return }
+                guard currentProject == project, ivyChat == url else { endIvyLive(); ivyStatus.stringValue = "Ivy’s chat changed."; return }
                 guard delivery.hasPrefix("Sent ·") || delivery.hasPrefix("Unconfirmed ·") || delivery.hasPrefix("Draft ready;") else {
                     endIvyLive(); ivyStatus.stringValue = delivery; return
                 }
@@ -1636,7 +1637,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
                     try await Task.sleep(nanoseconds: 750_000_000)
                     guard ivySession == id, currentProject == project, ivyChat == url else { break }
                     let replies = try await panes[3].ivyReplies(expected: url, id: id)
-                    guard ivySession == id, currentProject == project, ivyChat == url else { return }
+                    guard ivySession == id, currentProject == project, ivyChat == url else { break }
                     if let answer = replies.compactMap({ IvyAnswer.parse($0, id: id) }).last {
                         proposed = answer.steps
                         if ivyRequest.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) == words { ivyRequest.stringValue = "" }
@@ -1709,6 +1710,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
         }
     }
 
+    private var ivyMicTarget: String?
     private var ivyMic = false
     private let ivyRequest = NSTextField()
     private let ivyStatus = NSTextField(wrappingLabelWithString: "")
@@ -1793,6 +1795,8 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
             return
         }
         guard !finishingVoice else { return }
+        guard let target = ivyChat else { endIvyLive(); ivyStatus.stringValue = "Pin Ivy’s private chat first."; return }
+        ivyMicTarget = target
         ivyMic = true
         ivyStatus.stringValue = "Opening microphone…"
         ivyTalk.title = "Stop listening"
@@ -1896,6 +1900,9 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
             if !words.isEmpty {
                 ivyRequest.stringValue += (ivyRequest.stringValue.isEmpty ? "" : " ") + words
             }
+            let sameChat = ivyMicTarget != nil && ivyMicTarget == ivyChat
+            ivyMicTarget = nil
+            if liveIvy && !sameChat { endIvyLive(); ivyStatus.stringValue = "Ivy’s pinned chat changed. Your words are saved here."; return }
             if liveIvy && problem == nil && !words.isEmpty { askIvy(); return }
             if liveIvy { endIvyLive() }
             ivyStatus.stringValue = problem ?? "Review your words, then choose Ask Ivy."
