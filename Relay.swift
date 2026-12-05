@@ -890,11 +890,18 @@ final class Hub: NSObject, NSApplicationDelegate {
     func matches(_ query: String, in notes: [Entry]) -> [Entry] {
         let stop: Set<String> = ["the","about","this","that","what","did","were","for","and","how","our","was","are","have","can","you","with","workspace","when","who"]
         let words = Set(query.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { $0.count > 1 && !stop.contains($0) })
-        return notes.map { note -> (Entry, Int) in
+        var ranked: [(note: Entry, score: Int)] = []
+        for note in notes {
             let body = note.text.lowercased()
-            let score = words.reduce(0) { $0 + (body.contains($1) ? 1 : 0) }
-            return (note, score)
-        }.filter { $0.1 > 0 }.sorted { $0.1 == $1.1 ? $0.0.date > $1.0.date : $0.1 > $1.1 }.map { $0.0 }
+            var score = 0
+            for word in words where body.contains(word) { score += 1 }
+            if score > 0 { ranked.append((note, score)) }
+        }
+        ranked.sort { lhs, rhs in
+            if lhs.score == rhs.score { return lhs.note.date > rhs.note.date }
+            return lhs.score > rhs.score
+        }
+        return ranked.map { $0.note }
     }
     @objc func searchNotes() {
         do {

@@ -13,3 +13,12 @@ jobs:
           bash Install.command
           sleep 8
           pgrep -x Relay
+      - name: Package tested application
+        run: |
+          uname -m
+          ditto -c -k --sequesterRsrc --keepParent "$HOME/Applications/Relay Workspace 10.app" Relay-Mac.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relay-mac
+          path: Relay-Mac.zip
+          retention-days: 1
