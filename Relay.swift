@@ -1,6 +1,7 @@
 import Cocoa
 import UniformTypeIdentifiers
 import WebKit
+import Speech
 import ScreenCaptureKit
 import AVFoundation
 import ApplicationServices
@@ -244,7 +245,7 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         more.bezelStyle = .rounded
         more.setAccessibilityLabel(service.name + " navigation")
         for (title, action) in [("Add Desktop Window…", #selector(addDesktopWindow)), ("Work in desktop window", #selector(workInDesktop)), ("Use web pane", #selector(useWebPane)), ("Pin answer to board", #selector(pinToBoard)), ("Save selection as decision…", #selector(decisionSelection)), ("Focus pane / return to grid", #selector(toggleFocus)), ("Back", #selector(goBack)), ("Reload", #selector(reloadPage)),
-                                ("Close pop-up", #selector(closePopup)), ("Open start page", #selector(home)), ("Pin current chat as start page", #selector(pin))] {
+                                ("Open chat in browser for voice…", #selector(openVoiceBrowser)), ("Close pop-up", #selector(closePopup)), ("Open start page", #selector(home)), ("Pin current chat as start page", #selector(pin))] {
             actionMenu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
         }
         let pass = NSButton(title: "Pass selection…", target: self, action: #selector(passSelection))
@@ -441,6 +442,25 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         address.stringValue = "Start page saved"
     }
     private func updateAddress() { address.stringValue = isDesktop ? "Live · " + (desktopSource ?? "Shared window") : (active.url?.host ?? service.url.host ?? "") }
+    @objc private func openVoiceBrowser() {
+        let url = projectURL
+        if let chrome = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.Chrome") {
+            NSWorkspace.shared.open([url], withApplicationAt: chrome, configuration: .init()) { _, error in
+                if let error { DispatchQueue.main.async { NSApp.presentError(error) } }
+            }
+        } else if !NSWorkspace.shared.open(url) {
+            showDesktopMessage("Couldn’t open your browser", url.absoluteString)
+        }
+    }
+    func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+                 initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
+                 decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+        let matches = !isDesktop && webView === active && type == .microphone &&
+            origin.protocol == "https" && origin.host == service.url.host &&
+            frame.securityOrigin.protocol == origin.protocol && frame.securityOrigin.host == origin.host &&
+            frame.securityOrigin.port == origin.port && webView.url?.host == origin.host
+        decisionHandler(matches ? .prompt : .deny)
+    }
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { updateAddress() }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { updateAddress() }
     private func failed(_ error: Error, in view: WKWebView) {
@@ -923,6 +943,109 @@ final class Hub: NSObject, NSApplicationDelegate {
     var sending = false
     var projectLabel: String { currentProject ?? "Unfiled" }
 
+    private let mic = NSButton()
+    private var dictationID: UUID?
+    private var voiceEngine: AVAudioEngine?
+    private var speechRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var speechTask: SFSpeechRecognitionTask?
+    private var speechRecognizer: SFSpeechRecognizer?
+    private var transcript = ""
+    private var finishingVoice = false
+
+    @objc func dictate() {
+        if let id = dictationID {
+            guard voiceEngine != nil else { finishVoice(id); return }
+            finishInput()
+            finishingVoice = true
+            mic.isEnabled = false
+            mic.title = "Finishing…"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.finishVoice(id) }
+            return
+        }
+        let id = UUID()
+        dictationID = id
+        mic.title = "Cancel mic"
+        window.subtitle = "Waiting for microphone permission…"
+        Task { @MainActor in
+            let granted = await AVCaptureDevice.requestAccess(for: .audio)
+            guard dictationID == id else { return }
+            guard granted else { finishVoice(id, problem: "Allow Relay under System Settings → Privacy & Security → Microphone."); return }
+            let permission: SFSpeechRecognizerAuthorizationStatus = await withCheckedContinuation { continuation in
+                SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
+            }
+            guard dictationID == id else { return }
+            guard permission == .authorized else { finishVoice(id, problem: "Allow Relay under Privacy & Security → Speech Recognition, or use Mac Dictation in the shared draft."); return }
+            guard let recognizer = SFSpeechRecognizer(locale: .current), recognizer.isAvailable,
+                  recognizer.supportsOnDeviceRecognition else {
+                finishVoice(id, problem: "On-device recognition is unavailable for this language. Click the shared draft and use your Mac’s Dictation shortcut (System Settings → Keyboard → Dictation).")
+                return
+            }
+            let engine = AVAudioEngine()
+            let input = engine.inputNode
+            let format = input.outputFormat(forBus: 0)
+            guard format.channelCount > 0 && format.sampleRate > 0 else {
+                finishVoice(id, problem: "Select a microphone in System Settings → Sound → Input."); return
+            }
+            let request = SFSpeechAudioBufferRecognitionRequest()
+            request.requiresOnDeviceRecognition = true
+            request.shouldReportPartialResults = true
+            speechRequest = request
+            speechRecognizer = recognizer
+            voiceEngine = engine
+            input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in request.append(buffer) }
+            speechTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+                DispatchQueue.main.async {
+                    guard let self, self.dictationID == id else { return }
+                    if let result { self.transcript = result.bestTranscription.formattedString }
+                    if result?.isFinal == true || error != nil {
+                        let problem = self.finishingVoice && !self.transcript.isEmpty ? nil : error?.localizedDescription
+                        self.finishVoice(id, problem: problem)
+                    } else if !self.transcript.isEmpty {
+                        self.window.subtitle = "Listening · " + String(self.transcript.suffix(80))
+                    }
+                }
+            }
+            do {
+                engine.prepare()
+                try engine.start()
+                mic.title = "Stop mic"
+                window.subtitle = "Listening · click Stop mic to add your words to the shared draft"
+            } catch { finishVoice(id, problem: error.localizedDescription) }
+        }
+    }
+    private func finishInput() {
+        if let engine = voiceEngine {
+            engine.stop()
+            engine.inputNode.removeTap(onBus: 0)
+            voiceEngine = nil
+            speechRequest?.endAudio()
+        }
+    }
+    private func finishVoice(_ id: UUID, problem: String? = nil) {
+        guard dictationID == id else { return }
+        dictationID = nil
+        finishInput()
+        speechTask?.cancel()
+        speechTask = nil
+        speechRequest = nil
+        speechRecognizer = nil
+        let words = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        transcript = ""
+        finishingVoice = false
+        mic.title = "Dictate"
+        mic.isEnabled = true
+        if !words.isEmpty {
+            let existing = draft.stringValue
+            let separator = existing.isEmpty || existing.last?.isWhitespace == true ? "" : " "
+            draft.stringValue = existing + separator + words
+            resetQueue()
+        }
+        window.subtitle = words.isEmpty ? "" : "Dictation added · review your draft before sending"
+        if let problem { notice("Microphone input", problem) }
+    }
+    @objc func stopVoiceOnClose(_ notification: Notification) {
+        if let id = dictationID { finishVoice(id) }
+    }
     var guideWindow: NSWindow?
     @objc func showGuide() {
         if let guideWindow { guideWindow.makeKeyAndOrderFront(nil); return }
@@ -1397,7 +1520,13 @@ final class Hub: NSObject, NSApplicationDelegate {
         workflowButton.action = #selector(workflowMenu)
         let update = NSButton(title: "Update", target: self, action: #selector(installUpdate))
         update.bezelStyle = .rounded
-        let bar = NSStackView(views: [projectButton, workflowButton, observe, draft, next, update])
+        mic.title = "Dictate"
+        mic.bezelStyle = .rounded
+        mic.target = self
+        mic.action = #selector(dictate)
+        mic.toolTip = "Speak into the shared draft"
+        NotificationCenter.default.addObserver(self, selector: #selector(stopVoiceOnClose(_:)), name: NSWindow.willCloseNotification, object: window)
+        let bar = NSStackView(views: [projectButton, workflowButton, observe, draft, mic, next, update])
         for v in [grid, bar] {
             v.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(v)
