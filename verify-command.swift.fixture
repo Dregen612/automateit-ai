@@ -1,7 +1,7 @@
 func descendants(_ root: NSView) -> [NSView] { [root] + root.subviews.flatMap(descendants) }
 hub.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
 hub.openCommandCard()
-guard let sheet = hub.window.attachedSheet, let root = sheet.contentView else { fatalError("Command card missing") }
+guard let root = hub.window.contentView?.subviews.compactMap({ $0 as? NSVisualEffectView }).last else { fatalError("Command card missing") }
 root.layoutSubtreeIfNeeded()
 let views = descendants(root)
 let buttons = views.compactMap { $0 as? NSButton }
@@ -25,8 +25,10 @@ root.displayIfNeeded()
 let rep = root.bitmapImageRepForCachingDisplay(in: root.bounds)!
 root.cacheDisplay(in: root.bounds, to: rep)
 try rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "/tmp/Command-card.png"))
-button("Close").performClick(nil)
+let launcher = descendants(hub.window.contentView!).compactMap { $0 as? NSButton }.first { $0.title == "Hide card" }!
+launcher.performClick(nil)
+precondition(root.superview == nil && launcher.title == "Command")
 hub.openCommandCard()
-guard let reopened = hub.window.attachedSheet?.contentView else { fatalError("Card failed to reopen") }
+guard let reopened = hub.window.contentView?.subviews.compactMap({ $0 as? NSVisualEffectView }).last else { fatalError("Card failed to reopen") }
 precondition(descendants(reopened).compactMap { $0 as? NSTextView }.contains { $0.string == "Prepare a launch plan for Friday." })
 print("Command card selection, validation, and draft retention passed.")

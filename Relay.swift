@@ -873,7 +873,7 @@ final class Hub: NSObject, NSApplicationDelegate {
             window.subtitle = "Next · " + item.nextStep
         } catch { NSApp.presentError(error) }
     }
-    var currentProject: String? { didSet { if liveID != nil && oldValue != currentProject { stopLiveContext() } } }
+    var currentProject: String? { didSet { if oldValue != currentProject { closeCommandCard() }; if liveID != nil && oldValue != currentProject { stopLiveContext() } } }
     @objc func scratchpad() {
         let key = currentProject.map { "project/" + $0 } ?? "unfiled"
         do {
@@ -1492,7 +1492,8 @@ final class Hub: NSObject, NSApplicationDelegate {
             if NSPasteboard.general.writeObjects([image]) { window.subtitle = "Grid image copied · paste into a chat to share" }
         }
     }
-    private var commandSheet: NSPanel?
+    private var commandCard: NSVisualEffectView?
+    private let commandLauncher = NSButton()
     private let taskEditor = NSTextView()
     private var agentChecks: [NSButton] = []
     private var assignments: [NSTextField] = []
@@ -1501,15 +1502,24 @@ final class Hub: NSObject, NSApplicationDelegate {
     private let commandStatus = NSTextField(labelWithString: "")
 
     @objc func openCommandCard() {
-        guard !sending, window.attachedSheet == nil, commandSheet == nil else { return }
-        let sheet = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 580, height: 468),
-                            styleMask: [.titled], backing: .buffered, defer: false)
-        sheet.title = "Command card"
-        commandSheet = sheet
+        if commandCard != nil { closeCommandCard(); return }
+        guard !sending, window.attachedSheet == nil, let root = window.contentView else { return }
         let background = NSVisualEffectView()
+        commandCard = background
+        background.setAccessibilityLabel("Command card")
         background.material = .popover
+        background.blendingMode = .withinWindow
         background.state = .active
-        sheet.contentView = background
+        background.wantsLayer = true
+        background.layer?.cornerRadius = 20
+        background.layer?.borderWidth = 1.5
+        background.layer?.borderColor = NSColor.systemIndigo.withAlphaComponent(0.65).cgColor
+        background.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(background, positioned: .below, relativeTo: commandLauncher)
+        NSLayoutConstraint.activate([background.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+            background.centerYAnchor.constraint(equalTo: root.centerYAnchor, constant: -16),
+            background.widthAnchor.constraint(equalToConstant: 530)])
+        commandLauncher.title = "Hide card"
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -1518,6 +1528,7 @@ final class Hub: NSObject, NSApplicationDelegate {
         background.addSubview(stack)
         NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: background.leadingAnchor, constant: 24),
             stack.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -24),
+            stack.bottomAnchor.constraint(equalTo: background.bottomAnchor, constant: -20),
             stack.topAnchor.constraint(equalTo: background.topAnchor, constant: 18)])
         let heading = NSTextField(labelWithString: "Assign a task")
         heading.font = .systemFont(ofSize: 26, weight: .bold)
@@ -1584,8 +1595,7 @@ final class Hub: NSObject, NSApplicationDelegate {
         close.keyEquivalent = "\u{1b}"
         stack.addArrangedSubview(NSStackView(views: [dispatchButton, close]))
         refreshCommand()
-        window.beginSheet(sheet)
-        sheet.makeFirstResponder(taskEditor)
+        window.makeFirstResponder(taskEditor)
     }
     @objc private func refreshCommand() {
         let selected = agentChecks.indices.filter { agentChecks[$0].state == .on }
@@ -1595,10 +1605,11 @@ final class Hub: NSObject, NSApplicationDelegate {
         commandStatus.stringValue = selected.contains(where: { panes[$0].isDesktop }) ? "Desktop tasks use copy and paste. Web tasks go to the open chat." : "Each selected web chat receives the task and its own instruction."
     }
     @objc private func closeCommandCard() {
-        guard let sheet = commandSheet else { return }
-        window.endSheet(sheet)
-        sheet.orderOut(nil)
-        commandSheet = nil
+        guard let card = commandCard else { return }
+        window.makeFirstResponder(commandLauncher)
+        card.removeFromSuperview()
+        commandCard = nil
+        commandLauncher.title = "Command"
     }
     @objc private func commandTool(_ button: NSButton) {
         closeCommandCard()
@@ -1612,7 +1623,7 @@ final class Hub: NSObject, NSApplicationDelegate {
         let task = taskEditor.string.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !task.isEmpty else {
             commandStatus.stringValue = "Write a task above before assigning it."
-            commandSheet?.makeFirstResponder(taskEditor)
+            window.makeFirstResponder(taskEditor)
             return
         }
         let jobs = agentChecks.indices.filter { agentChecks[$0].state == .on }.map { i -> (ChatPane, String, String, Bool) in
@@ -2126,13 +2137,29 @@ final class Hub: NSObject, NSApplicationDelegate {
         liveButton.bezelStyle = .rounded
         liveButton.target = self
         liveButton.action = #selector(configureLive)
-        let command = NSButton(title: "Command", target: self, action: #selector(openCommandCard))
-        command.toolTip = "Assign tasks and open tools (⌘K)"
-        let bar = NSStackView(views: [command, projectButton, workflowButton, liveButton, observe, draft, mic, next, update])
+        let bar = NSStackView(views: [projectButton, workflowButton, liveButton, observe, draft, mic, next, update])
         for v in [grid, bar] {
             v.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(v)
         }
+        commandLauncher.title = "Command"
+        commandLauncher.target = self
+        commandLauncher.action = #selector(openCommandCard)
+        commandLauncher.image = NSImage(systemSymbolName: "command", accessibilityDescription: nil)
+        commandLauncher.imagePosition = .imageLeading
+        commandLauncher.font = .systemFont(ofSize: 13, weight: .semibold)
+        commandLauncher.isBordered = false
+        commandLauncher.contentTintColor = .white
+        commandLauncher.wantsLayer = true
+        commandLauncher.layer?.cornerRadius = 17
+        commandLauncher.layer?.backgroundColor = NSColor(srgbRed: 0.31, green: 0.22, blue: 0.65, alpha: 1).cgColor
+        commandLauncher.toolTip = "Show or hide the command card (⌘K)"
+        commandLauncher.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(commandLauncher)
+        NSLayoutConstraint.activate([commandLauncher.trailingAnchor.constraint(equalTo: grid.trailingAnchor, constant: -10),
+            commandLauncher.bottomAnchor.constraint(equalTo: grid.bottomAnchor, constant: -7),
+            commandLauncher.widthAnchor.constraint(equalToConstant: 112),
+            commandLauncher.heightAnchor.constraint(equalToConstant: 34)])
         NSLayoutConstraint.activate([grid.topAnchor.constraint(equalTo: root.topAnchor),
             grid.leadingAnchor.constraint(equalTo: root.leadingAnchor), grid.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             grid.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -8),
