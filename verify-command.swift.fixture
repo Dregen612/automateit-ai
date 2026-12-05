@@ -32,3 +32,75 @@ hub.openCommandCard()
 guard let reopened = hub.window.contentView?.subviews.compactMap({ $0 as? NSVisualEffectView }).last else { fatalError("Card failed to reopen") }
 precondition(descendants(reopened).compactMap { $0 as? NSTextView }.contains { $0.string == "Prepare a launch plan for Friday." })
 print("Command card selection, validation, and draft retention passed.")
+
+extension Hub {
+    @MainActor func exerciseDelivery() async throws {
+        let cash = panes[1]
+        let address = "https://chatgpt.com/c/fixture"
+        func load(_ mode: String, existing: String = "", duplicate: Bool = false) async throws {
+            let markup = """
+                <main>\(duplicate ? "<div data-message-author-role='user'>duplicate</div>" : "")</main>
+                <form onsubmit="return false"><textarea id="prompt-textarea">\(existing)</textarea>
+                <button type="button" data-testid="send-button" onclick="record()">Send</button></form>
+                <script>
+                window.clicks=0;function record(){clicks++;let f=document.querySelector('textarea'),t=f.value;f.value='';
+                if ('\(mode)'==='delay')setTimeout(()=>{let n=document.createElement('div');n.dataset.messageAuthorRole='user';n.innerText=t;document.querySelector('main').append(n)},500)}
+                </script>
+                """
+            cash.browser.loadSimulatedRequest(URLRequest(url: URL(string: address)!), responseHTML: markup)
+            try await Task.sleep(nanoseconds: 300_000_000)
+            for _ in 0..<60 where cash.browser.isLoading { try await Task.sleep(nanoseconds: 100_000_000) }
+        }
+        func assign(_ text: String, to i: Int) async throws -> String {
+            for j in agentChecks.indices {
+                agentChecks[j].state = i == j ? .on : .off
+                assignments[j].stringValue = ""
+            }
+            taskEditor.string = text
+            refreshCommand()
+            dispatchButton.performClick(nil)
+            for _ in 0..<160 where sending { try await Task.sleep(nanoseconds: 100_000_000) }
+            precondition(!sending && commandCard != nil && taskEditor.string == text)
+            print("Fixture:",text,deliveryLabels[i].stringValue)
+            return deliveryLabels[i].stringValue
+        }
+        func clicks() async throws -> Int { try await cash.browser.evaluateJavaScript("clicks") as! Int }
+        try await load("none")
+        UserDefaults.standard.set(URL(string:"https://chatgpt.com/c/different")!, forKey:"start.chatgpt.com")
+        let wrong = try await assign("wrong", to:1)
+        let wrongClicks = try await clicks()
+        precondition(wrong.hasPrefix("Blocked") && wrongClicks == 0 && cash.browser.url?.absoluteString == address)
+        UserDefaults.standard.set(URL(string:address)!, forKey:"start.chatgpt.com")
+        try await load("none",existing:"my existing draft")
+        let draft = try await assign("preserve",to:1)
+        let preserved = try await cash.browser.evaluateJavaScript("document.querySelector('textarea').value") as! String
+        precondition(draft.contains("Existing draft") && preserved == "my existing draft")
+        try await load("none",duplicate:true)
+        let old = try await assign("duplicate",to:1)
+        precondition(old.hasPrefix("Unconfirmed"))
+        _ = try await assign("duplicate",to:1)
+        let repeats = try await clicks()
+        precondition(repeats == 1)
+        try await load("none")
+        let cleared = try await assign("cleared",to:1)
+        precondition(cleared.hasPrefix("Unconfirmed"))
+        try await load("delay")
+        let confirmed = try await assign("delayed",to:1)
+        precondition(confirmed.hasPrefix("Sent ·"))
+        let ivy = panes[3]
+        ivy.browser.loadSimulatedRequest(URLRequest(url:URL(string:"https://web.telegram.org/a/#123")!), responseHTML:"<form><div contenteditable='true' class='input-message-input'></div><button class='send'>Send</button></form>")
+        try await Task.sleep(nanoseconds:500_000_000)
+        UserDefaults.standard.removeObject(forKey:"start.web.telegram.org")
+        let unpinned = try await assign("unpinned",to:3)
+        precondition(unpinned.hasPrefix("Blocked") && unpinned.contains("pin"))
+        let manual = try await assign("desktop",to:0)
+        precondition(manual.hasPrefix("Manual"))
+        recoveryButtons[0].performClick(nil)
+        precondition(deliveryLabels[0].stringValue.hasPrefix("Copied") && NSPasteboard.general.string(forType:.string) == "desktop")
+    }
+}
+Task { @MainActor in
+    do { try await hub.exerciseDelivery(); print("Command delivery fixtures passed."); exit(0) }
+    catch { fatalError("Fixture error: \(error)") }
+}
+RunLoop.main.run()

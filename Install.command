@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
-dest="$HOME/Applications/Relay Workspace 17.app"
+dest="$HOME/Applications/Relay Workspace 17 Review.app"
 if [[ -e "$dest" ]]; then
   if [[ -x "$dest/Contents/MacOS/Relay" ]] &&
      [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$dest/Contents/Info.plist")" == "local.relay.embeddedworkspace" ]] &&

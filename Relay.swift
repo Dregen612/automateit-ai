@@ -683,7 +683,7 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
     func setLiveToken(_ token: String) {
         browser.callAsyncJavaScript("globalThis.relayLiveToken = token", arguments: ["token": token], in: nil, in: .defaultClient) { _ in }
     }
-    func submit(_ question: String, expected: String, image: String? = nil, token: String = "") async throws -> String {
+    func submit(_ question: String, expected: String, image: String? = nil, token: String = "", command: Bool = false) async throws -> String {
         guard !isDesktop else { return "Use Copy draft & focus to paste in the desktop app." }
         guard popups.isEmpty else { return "Close the sign-in pop-up first." }
         let script = #"""
@@ -692,6 +692,17 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
                               (!live || globalThis.relayLiveToken === token);
         if (!valid())
             return "Conversation changed; skipped.";
+        const assignment = typeof command !== 'undefined' && command;
+        const routes = {
+            'chatgpt.com': /^\/(?:g\/[^/]+\/)?c\/[\w-]+\/?$/,
+            'claude.ai': /^\/chat\/[\w-]+\/?$/,
+            'grok.com': /^\/(?:c|chat)\/[\w-]+\/?$/,
+            'web.telegram.org': /^\/(?:a|k)\/?$/
+        };
+        if (assignment && (!routes[host]?.test(location.pathname) || location.href !== pinned ||
+            (host === 'web.telegram.org' && !/^#(?:-?\d+|@[\w]+)$/.test(location.hash)))) {
+            return "Open the intended thread and pin it via •••.";
+        }
         const telegram = host === 'web.telegram.org';
         if (telegram && (!location.hash || location.href !== pinned)) return "Pin Ivy’s chat before sending.";
         const selectors = {
@@ -709,8 +720,8 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         if (value()) return "Existing draft preserved; skipped.";
         const composer = field.closest('form') || field.parentElement?.parentElement || field;
         const hasAttachment = () => !!composer.querySelector('[data-testid*="attachment"], button[aria-label*="Remove file" i], button[aria-label*="Remove attachment" i], button[aria-label*="Remove image" i], img[src^="blob:"]');
-        if (live && hasAttachment()) return "Existing attachment preserved; skipped.";
-        if (live && document.querySelector('button[data-testid="stop-button"],button[aria-label="Stop generating" i],button[aria-label="Stop response" i]')) return "Chat is still answering; skipped.";
+        if ((live || assignment) && hasAttachment()) return "Existing attachment preserved; skipped.";
+        if ((live || assignment) && document.querySelector('button[data-testid="stop-button"],button[aria-label="Stop generating" i],button[aria-label="Stop response" i]')) return "Chat is still answering; skipped.";
         let attached = false;
         if (typeof imageData === 'string' && imageData.length) {
             const bytes = Uint8Array.from(atob(imageData), c => c.charCodeAt(0));
@@ -728,10 +739,39 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         if (!valid() || value() !== question.trim()) return "Review the draft in this pane.";
         const buttons = Array.from(document.querySelectorAll(pair[1])).filter(el => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true');
         if (buttons.length !== 1) return "Draft ready; click Send in this pane.";
+        if (assignment) {
+            if (!valid() || !field.isConnected || hasAttachment() || !composer.contains(buttons[0]))
+                return "Composer changed. Inspect the draft.";
+            const outgoing = {
+                'chatgpt.com': '[data-message-author-role="user"]',
+                'claude.ai': '[data-testid="user-message"]',
+                'grok.com': '[data-message-author-role="user"],[data-testid="user-message"]',
+                'web.telegram.org': '.Message.own .text-content,.bubble.is-out .message'
+            };
+            const matching = () => [...document.querySelectorAll(outgoing[host])].filter(node =>
+                !node.closest('form,aside,nav,[contenteditable=true]') &&
+                node.innerText.trim() === question.trim());
+            const before = new Set(matching());
+            const idOf = node => {
+                const parent = node.closest('[data-message-id],[data-mid],[data-msg-id]');
+                return parent && (parent.dataset.messageId || parent.dataset.mid || parent.dataset.msgId);
+            };
+            const oldIDs = new Set([...before].map(idOf).filter(Boolean));
+            buttons[0].click();
+            for (let poll = 0; poll < 24 && valid(); poll++) {
+                const now = matching();
+                if (now.length > before.size && now.some(node => !before.has(node) &&
+                    visible(node) && (!idOf(node) || !oldIDs.has(idOf(node)))) &&
+                    [...before].every(node => now.includes(node) || (idOf(node) && now.some(n => idOf(n) === idOf(node)))))
+                    return "Sent · matching outgoing message observed.";
+                await new Promise(resolve => setTimeout(resolve, 250));
+            }
+            return "Unconfirmed · send clicked. Inspect the thread.";
+        }
         buttons[0].click();
         return attached ? "Send clicked with grid attachment; check the pane." : "Send clicked; check the pane for its reply.";
         """#
-        let result = try await scriptResult(script, arguments: ["question": question, "expected": expected, "imageData": image ?? "", "token": token,
+        let result = try await scriptResult(script, arguments: ["question": question, "expected": expected, "imageData": image ?? "", "token": token, "command": command,
             "host": service.url.host ?? "", "pinned": UserDefaults.standard.url(forKey: startKey)?.absoluteString ?? ""])
         return result as? String ?? "Check this pane."
     }
@@ -1498,6 +1538,11 @@ final class Hub: NSObject, NSApplicationDelegate {
     private var agentChecks: [NSButton] = []
     private var assignments: [NSTextField] = []
     private var commandProject: String?
+    private var deliveryLabels: [NSTextField] = []
+    private var recoveryButtons: [NSButton] = []
+    private var manualTasks: [Int: String] = [:]
+    private var attempted: [[String]: String] = [:]
+    private var commandDrafts: [String: (String, [String], [Bool])] = [:]
     private let dispatchButton = NSButton()
     private let commandStatus = NSTextField(labelWithString: "")
 
@@ -1523,7 +1568,7 @@ final class Hub: NSObject, NSApplicationDelegate {
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 9
+        stack.spacing = 4
         stack.translatesAutoresizingMaskIntoConstraints = false
         background.addSubview(stack)
         NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: background.leadingAnchor, constant: 24),
@@ -1535,8 +1580,15 @@ final class Hub: NSObject, NSApplicationDelegate {
         let project = NSTextField(labelWithString: projectLabel)
         project.textColor = .secondaryLabelColor
         stack.addArrangedSubview(NSStackView(views: [heading, project]))
+        let savedDraft = commandDrafts[projectLabel]
         if commandProject != projectLabel {
-            taskEditor.string = ""
+            if let prior = commandProject {
+                commandDrafts[prior] = (taskEditor.string, assignments.map { $0.stringValue }, agentChecks.map { $0.state == .on })
+            }
+            taskEditor.string = savedDraft?.0 ?? ""
+            deliveryLabels.removeAll()
+            recoveryButtons.removeAll()
+            manualTasks.removeAll()
             agentChecks.removeAll()
             assignments.removeAll()
             commandProject = projectLabel
@@ -1553,25 +1605,37 @@ final class Hub: NSObject, NSApplicationDelegate {
         taskEditor.textContainer?.widthTracksTextView = true
         stack.addArrangedSubview(editorBox)
         editorBox.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        editorBox.heightAnchor.constraint(equalToConstant: 84).isActive = true
+        editorBox.heightAnchor.constraint(equalToConstant: 65).isActive = true
         let agents = NSTextField(labelWithString: "Agents and individual instructions")
         agents.font = .systemFont(ofSize: 13, weight: .semibold)
         stack.addArrangedSubview(agents)
         for (i, pane) in panes.enumerated() {
             if i == agentChecks.count {
                 let check = NSButton(checkboxWithTitle: pane.service.name, target: self, action: #selector(refreshCommand))
-                check.state = .off
+                check.state = savedDraft?.2.indices.contains(i) == true && savedDraft?.2[i] == true ? .on : .off
                 check.contentTintColor = pane.service.color
                 agentChecks.append(check)
                 let role = NSTextField()
                 role.placeholderString = "Optional instruction"
                 role.setAccessibilityLabel("Instruction for " + pane.service.name)
+                role.stringValue = savedDraft?.1.indices.contains(i) == true ? savedDraft!.1[i] : ""
                 assignments.append(role)
+                let status = NSTextField(labelWithString: "")
+                status.font = .systemFont(ofSize: 11)
+                status.lineBreakMode = .byTruncatingTail
+                deliveryLabels.append(status)
+                let recovery = NSButton(title: "Inspect chat", target: self, action: #selector(commandRecovery(_:)))
+                recovery.tag = i
+                recovery.controlSize = .small
+                recoveryButtons.append(recovery)
             }
             let check = agentChecks[i], role = assignments[i]
             let row = NSStackView(views: [check, role])
             stack.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            let details = NSStackView(views: [deliveryLabels[i], recoveryButtons[i]])
+            details.isHidden = deliveryLabels[i].stringValue.isEmpty
+            stack.addArrangedSubview(details)
             if !check.constraints.contains(where: { $0.firstAttribute == .width }) {
                 check.widthAnchor.constraint(equalToConstant: 110).isActive = true
             }
@@ -1626,43 +1690,59 @@ final class Hub: NSObject, NSApplicationDelegate {
             window.makeFirstResponder(taskEditor)
             return
         }
-        let jobs = agentChecks.indices.filter { agentChecks[$0].state == .on }.map { i -> (ChatPane, String, String, Bool) in
+        let selected = agentChecks.indices.filter { agentChecks[$0].state == .on }
+        guard !sending, !selected.isEmpty else { return }
+        let project = projectLabel
+        let jobs = selected.map { i -> (Int, String, String, Bool) in
             let role = assignments[i].stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            let instruction = role.isEmpty ? task : task + "\n\nYour assignment: " + role
-            return (panes[i], panes[i].projectURL.absoluteString, instruction, panes[i].isDesktop)
+            return (i, panes[i].projectURL.absoluteString, role.isEmpty ? task : task + "\n\nYour assignment: " + role, panes[i].isDesktop)
         }
-        guard !sending, !jobs.isEmpty else { return }
         sending = true
-        closeCommandCard()
+        refreshCommand()
         Task { @MainActor in
-            defer { sending = false }
-            var receipts: [String] = []
-            for (pane, url, instruction, desktop) in jobs {
-                let name = pane.service.name
+            defer { sending = false; refreshCommand() }
+            for (i, url, instruction, desktop) in jobs {
+                guard projectLabel == project && commandProject == project else { break }
+                let pane = panes[i]
+                let key = [project, pane.service.storageKey, url, instruction]
+                if let prior = attempted[key] { showDelivery(i, prior); continue }
                 if desktop {
-                    let alert = NSAlert()
-                    alert.messageText = "Task for " + name
-                    alert.informativeText = instruction
-                    alert.addButton(withTitle: "Copy and focus")
-                    alert.addButton(withTitle: "Skip")
-                    guard pane.isDesktop, alert.runModal() == .alertFirstButtonReturn else {
-                        receipts.append(name + " · Skipped"); continue
-                    }
-                    NSPasteboard.general.clearContents()
-                    guard NSPasteboard.general.setString(instruction, forType: .string) else {
-                        receipts.append(name + " · Clipboard unavailable"); continue
-                    }
-                    pane.focus()
-                    notice("Finish the handoff to " + name, "Paste and send in the desktop app, then return to Relay to continue.")
-                    receipts.append(name + " · Copied for manual delivery")
-                } else {
-                    do { receipts.append(name + " · " + (try await pane.submit(instruction, expected: url))) }
-                    catch { receipts.append(name + " · Couldn’t access the composer.") }
+                    manualTasks[i] = instruction
+                    showDelivery(i, "Manual · copy, paste and send in the desktop app.", copy: true)
+                    continue
                 }
+                manualTasks[i] = nil
+                showDelivery(i, "Checking the pinned thread…")
+                let result: String
+                do { result = try await pane.submit(instruction, expected: url, command: true) }
+                catch { result = "Unconfirmed · connection interrupted. Inspect the thread." }
+                let terminal = result.hasPrefix("Sent ·") || result.hasPrefix("Unconfirmed ·")
+                if terminal { attempted[key] = result }
+                guard projectLabel == project && commandProject == project else { break }
+                showDelivery(i, terminal ? result : "Blocked · " + result)
             }
-            notice("Task delivery", receipts.joined(separator: "\n"))
-            refreshCommand()
         }
+    }
+    private func showDelivery(_ i: Int, _ result: String, copy: Bool = false) {
+        let label = deliveryLabels[i]
+        label.stringValue = result
+        label.toolTip = result
+        label.superview?.isHidden = false
+        recoveryButtons[i].title = copy ? "Copy and focus" : "Inspect chat"
+    }
+    @objc private func commandRecovery(_ sender: NSButton) {
+        let i = sender.tag
+        if let instruction = manualTasks[i] {
+            guard panes[i].isDesktop else { showDelivery(i, "Blocked · reattach the intended desktop window."); manualTasks[i] = nil; return }
+            NSPasteboard.general.clearContents()
+            guard NSPasteboard.general.setString(instruction, forType: .string) else {
+                showDelivery(i, "Blocked · clipboard unavailable.", copy: true); return
+            }
+            showDelivery(i, "Copied · paste and send manually.", copy: true)
+        }
+        closeCommandCard()
+        layoutPanes(panes[i])
+        panes[i].focus()
     }
 
     @objc func workflowMenu() {

@@ -39,14 +39,17 @@ jobs:
           /tmp/library-check
       - name: Check WebKit microphone API and voice permission declarations
         run: |
-          bundle="$HOME/Applications/Relay Workspace 17.app"
+          bundle="$HOME/Applications/Relay Workspace 17 Review.app"
           test -n "$(/usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "$bundle/Contents/Info.plist")"
           test -n "$(/usr/libexec/PlistBuddy -c 'Print :NSSpeechRecognitionUsageDescription' "$bundle/Contents/Info.plist")"
           cp verify-mic.swift.fixture /tmp/voice-check.swift
           swift /tmp/voice-check.swift
       - name: Exercise command card
         run: |
-          sed '/^app.run()$/d' Relay.swift > /tmp/main.swift
+          # Local simulated WK responses only. Stand in for a bound Claude desktop window.
+          sed -e '/^app.run()$/d' -e '/^        home()$/d' -e 's/var isDesktop: Bool { capture != nil }/var isDesktop: Bool { service.name == "Claude" || capture != nil }/' -e '/@objc func workInDesktop() {/a\
+                  if service.name == "Claude" { return }
+          ' Relay.swift > /tmp/main.swift
           cat verify-command.swift.fixture >> /tmp/main.swift
           swiftc -swift-version 5 /tmp/main.swift -o /tmp/card-check
           /tmp/card-check
@@ -58,7 +61,7 @@ jobs:
       - name: Package tested application
         run: |
           uname -m
-          ditto -c -k --sequesterRsrc --keepParent "$HOME/Applications/Relay Workspace 17.app" Relay-Mac.zip
+          ditto -c -k --sequesterRsrc --keepParent "$HOME/Applications/Relay Workspace 17 Review.app" Relay-Mac.zip
       - uses: actions/upload-artifact@v4
         with:
           name: relay-${{ matrix.os }}
