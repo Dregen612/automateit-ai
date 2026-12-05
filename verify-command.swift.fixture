@@ -232,7 +232,10 @@ extension Hub {
         precondition(ivy.connectPrivateChat(ivyURL) && ivyChat == ivyURL.absoluteString)
         openIvyVoicePanel()
         ivyRequest.stringValue = "Review the plan"
-        ivyAsk.performClick(nil)
+        updateIvyLiveTitle()
+        precondition(liveIvyButton.title == "Send & go live")
+        liveIvyButton.performClick(nil)
+        precondition(liveIvy && ivyJob != nil && dictationID == nil)
         for _ in 0..<140 where ivyJob != nil { try await Task.sleep(nanoseconds:100_000_000) }
         precondition(ivyStatus.stringValue == "I can draft that." && proposed.count == 1 && planButton.isEnabled, "Ivy: " + ivyStatus.stringValue)
         precondition(ivyHistory.string == "You\nReview the plan\n\nIvy\nI can draft that.")

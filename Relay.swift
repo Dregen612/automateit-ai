@@ -1583,7 +1583,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
     @objc private func connectIvyChat() {
         let pane = panes[3]
         guard !liveIvy, ivyJob == nil, dictationID == nil else { ivyStatus.stringValue = "Finish the current voice turn before connecting a chat."; return }
-        if ivyChat != nil { ivyStatus.stringValue = "Ivy is connected. Choose Start live conversation."; return }
+        if ivyChat != nil { ivyStatus.stringValue = ivyConnectedHint; return }
         guard let url = pane.privateTelegramURL else { ivyStatus.stringValue = ivyConnectionHint; return }
         let alert = NSAlert()
         alert.messageText = "Is this your conversation with Ivy?"
@@ -1591,7 +1591,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
         alert.addButton(withTitle: "Connect")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        ivyStatus.stringValue = pane.connectPrivateChat(url) ? "Ivy is connected. Choose Start live conversation." : "The chat changed. Open Ivy’s chat and connect again."
+        ivyStatus.stringValue = pane.connectPrivateChat(url) ? ivyConnectedHint : "The chat changed. Open Ivy’s chat and connect again."
     }
     @objc private func ivyOrb() {
         if commandCard != nil { closeCommandCard(); return }
@@ -1605,7 +1605,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
     }
     private func endIvyLive() {
         liveIvy = false
-        liveIvyButton.title = "Start live conversation"
+        updateIvyLiveTitle()
         silenceTimer?.invalidate()
         speakingTurn = nil
         speaker.stopSpeaking(at: .immediate)
@@ -1631,6 +1631,15 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
             } catch { if ivySession == id { ivyStatus.stringValue = "Unconfirmed · inspect Ivy’s chat." } }
         }
     }
+    private var ivyHasDraft: Bool {
+        !ivyRequest.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    @objc private func updateIvyLiveTitle() {
+        liveIvyButton.title = liveIvy ? "End live conversation" : (ivyHasDraft ? "Send & go live" : "Start live conversation")
+    }
+    private var ivyConnectedHint: String {
+        ivyHasDraft ? "Ivy is connected. Choose Send & go live to send these words and hear her reply." : "Ivy is connected. Choose Start live conversation."
+    }
     @objc private func toggleIvyLive() {
         if liveIvy { endIvyLive(); return }
         guard ivyChat != nil else { ivyStatus.stringValue = ivyConnectionHint; return }
@@ -1638,13 +1647,9 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
         guard ivyJob == nil else { ivyStatus.stringValue = "Waiting for Ivy’s current reply."; return }
         guard proposed.isEmpty else { ivyStatus.stringValue = "Choose Review actions to finish the pending plan."; return }
         guard dictationID == nil else { ivyStatus.stringValue = "Stop the current dictation before going live."; return }
-        guard ivyRequest.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            ivyStatus.stringValue = "Choose Ask Ivy to send your draft, or clear the request field before going live."
-            return
-        }
         liveIvy = true
-        liveIvyButton.title = "End live conversation"
-        toggleIvyMic()
+        updateIvyLiveTitle()
+        if ivyHasDraft { askIvy() } else { toggleIvyMic() }
     }
     private func resetIvySilence(_ id: UUID) {
         silenceTimer?.invalidate()
@@ -1705,6 +1710,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
                         recordIvyExchange(request: words, reply: answer.reply)
                         proposed = answer.steps
                         if ivyRequest.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) == words { ivyRequest.stringValue = "" }
+                        updateIvyLiveTitle()
                         planButton.isEnabled = !proposed.isEmpty
                         let liveWhenAsking = liveIvy
                         if !proposed.isEmpty && liveIvy { endIvyLive() }
@@ -1832,6 +1838,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
             let telegram = NSButton(title: "Show Telegram", target: self, action: #selector(showIvyTelegram))
             content.addArrangedSubview(NSStackView(views: [connect, telegram]))
             ivyRequest.placeholderString = "Speak or type your request"
+            NotificationCenter.default.addObserver(self, selector: #selector(updateIvyLiveTitle), name: NSControl.textDidChangeNotification, object: ivyRequest)
             ivyRequest.setAccessibilityLabel("Request for Ivy")
             content.addArrangedSubview(ivyRequest)
             ivyRequest.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -40).isActive = true
@@ -1840,7 +1847,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
             ivyTalk.action = #selector(toggleIvyMic)
             ivyTalk.bezelStyle = .rounded
             speaker.delegate = self
-            liveIvyButton.title = "Start live conversation"
+            updateIvyLiveTitle()
             liveIvyButton.target = self
             liveIvyButton.action = #selector(toggleIvyLive)
             planButton.title = "Review actions…"
@@ -1901,6 +1908,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
             ivyStatus.stringValue = ""
         }
         refreshIvyHistory()
+        updateIvyLiveTitle()
         ivyWindow?.subtitle = projectLabel
         ivyWindow?.makeKeyAndOrderFront(nil)
     }
@@ -2045,6 +2053,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
             if !words.isEmpty {
                 ivyRequest.stringValue += (ivyRequest.stringValue.isEmpty ? "" : " ") + words
             }
+            updateIvyLiveTitle()
             let sameChat = ivyMicTarget != nil && ivyMicTarget == ivyChat
             ivyMicTarget = nil
             if liveIvy && !sameChat { endIvyLive(); ivyStatus.stringValue = "Ivy’s pinned chat changed. Your words are saved here."; return }
@@ -2052,7 +2061,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
             if liveIvy { endIvyLive() }
             if let problem { ivyStatus.stringValue = problem }
             else if words.isEmpty { ivyStatus.stringValue = "No words detected. Check System Settings → Sound → Input, then click Talk to Ivy again." }
-            else { ivyStatus.stringValue = ivyChat == nil ? "Your words are ready. " + ivyConnectionHint : "Review your words, then choose Ask Ivy." }
+            else { ivyStatus.stringValue = ivyChat == nil ? "Your words are ready. " + ivyConnectionHint : "Choose Send & go live to hear Ivy reply, or Ask Ivy for a text reply." }
             window.subtitle = ivyStatus.stringValue
             return
         }
