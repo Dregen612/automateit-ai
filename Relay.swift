@@ -817,9 +817,12 @@ final class CommandLauncher: NSButton {
         orbit.position = CGPoint(x: 23, y: bounds.midY)
     }
     @objc private func updateMotion() {
+        applyMotion(reduced: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    }
+    private func applyMotion(reduced: Bool) {
         orbit.removeAnimation(forKey: "route")
         orbit.isHidden = !routing
-        if routing && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        if routing && !reduced {
             let turn = CABasicAnimation(keyPath: "transform.rotation.z")
             turn.fromValue = 0
             turn.toValue = Double.pi * 2
@@ -857,6 +860,8 @@ final class CommandLauncher: NSButton {
         text.draw(at: NSPoint(x: 42, y: (bounds.height - text.size(withAttributes: label).height)/2), withAttributes: label)
     }
 }
+
+private final class MissionList: NSStackView { override var isFlipped: Bool { true } }
 
 struct MissionAssignment: Codable {
     let id: UUID
@@ -1674,7 +1679,7 @@ final class Hub: NSObject, NSApplicationDelegate {
         board.subtitle = projectLabel
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
-        let stack = NSStackView()
+        let stack = MissionList()
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 12
@@ -1695,17 +1700,16 @@ final class Hub: NSObject, NSApplicationDelegate {
         }
         if boardCards.isEmpty { stack.addArrangedSubview(NSTextField(labelWithString: "Tasks assigned in this project appear here.")) }
         for (i, item) in boardCards.enumerated() {
-            let card = NSBox()
-            card.boxType = .custom
-            card.cornerRadius = 12
-            card.fillColor = .controlBackgroundColor
-            card.borderColor = .separatorColor
-            card.contentViewMargins = NSSize(width: 12, height: 10)
             let body = NSStackView()
             body.orientation = .vertical
             body.alignment = .leading
             body.spacing = 6
-            card.contentView = body
+            body.wantsLayer = true
+            body.layer?.cornerRadius = 12
+            body.layer?.borderWidth = 1
+            body.layer?.borderColor = NSColor.separatorColor.cgColor
+            body.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+            body.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
             let name = NSTextField(labelWithString: item.agent + "   ·   " + DateFormatter.localizedString(from: item.date, dateStyle: .short, timeStyle: .short))
             name.textColor = .secondaryLabelColor
             body.addArrangedSubview(name)
@@ -1722,9 +1726,11 @@ final class Hub: NSObject, NSApplicationDelegate {
             jump.isEnabled = missionTarget(item) != nil
             jump.toolTip = "Available when the original pinned conversation is open."
             body.addArrangedSubview(NSStackView(views: [done, jump]))
-            stack.addArrangedSubview(card)
-            card.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36).isActive = true
-            card.heightAnchor.constraint(equalTo: body.heightAnchor, constant: 20).isActive = true
+            stack.addArrangedSubview(body)
+            body.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36).isActive = true
+            for case let label as NSTextField in body.arrangedSubviews {
+                label.widthAnchor.constraint(equalTo: body.widthAnchor, constant: -28).isActive = true
+            }
         }
         board.contentView?.layoutSubtreeIfNeeded()
         if let oldOffset { scroll.contentView.scroll(to: oldOffset); scroll.reflectScrolledClipView(scroll.contentView) }
@@ -1935,13 +1941,13 @@ final class Hub: NSObject, NSApplicationDelegate {
                 guard projectLabel == project && commandProject == project else { break }
                 let pane = panes[i]
                 let key = [project, pane.service.storageKey, url, instruction]
+                manualTasks[i] = nil
                 if let prior = attempted[key] { showDelivery(i, prior); continue }
                 if desktop {
                     manualTasks[i] = instruction
                     showDelivery(i, "Manual · copy, paste and send in the desktop app.", copy: true)
                     continue
                 }
-                manualTasks[i] = nil
                 if let name = currentProject, let saved = projects[name]?[pane.service.storageKey], saved != url {
                     showDelivery(i, "Blocked · open the conversation saved for this project.")
                     continue

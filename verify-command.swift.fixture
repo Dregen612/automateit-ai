@@ -33,6 +33,18 @@ guard let reopened = hub.window.contentView?.subviews.compactMap({ $0 as? NSVisu
 precondition(descendants(reopened).compactMap { $0 as? NSTextView }.contains { $0.string == "Prepare a launch plan for Friday." })
 print("Command card selection, validation, and draft retention passed.")
 
+extension CommandLauncher {
+    func verifyMotionSettings() {
+        precondition(!routing && orbit.isHidden && orbit.animation(forKey: "route") == nil)
+        routing = true
+        applyMotion(reduced: true)
+        precondition(!orbit.isHidden && orbit.animation(forKey: "route") == nil)
+        applyMotion(reduced: false)
+        precondition(orbit.animation(forKey: "route") != nil)
+        routing = false
+        precondition(orbit.isHidden && orbit.animation(forKey: "route") == nil)
+    }
+}
 extension Hub {
     @MainActor func exerciseDelivery() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -42,6 +54,8 @@ extension Hub {
         root.layoutSubtreeIfNeeded()
         precondition(commandLauncher.superview === root && !(commandLauncher.superview is NSStackView))
         precondition(grid.frame.contains(commandLauncher.frame) && commandLauncher.accessibilityRole() == .button)
+        commandLauncher.verifyMotionSettings()
+        precondition(commandLauncher.acceptsFirstResponder && commandLauncher.accessibilityHelp()?.contains("Command K") == true)
         let beforeGrid = grid.frame
         commandLauncher.performClick(nil)
         commandLauncher.performClick(nil)
