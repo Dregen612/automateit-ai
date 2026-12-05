@@ -1,0 +1,32 @@
+func descendants(_ root: NSView) -> [NSView] { [root] + root.subviews.flatMap(descendants) }
+hub.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+hub.openCommandCard()
+guard let sheet = hub.window.attachedSheet, let root = sheet.contentView else { fatalError("Command card missing") }
+root.layoutSubtreeIfNeeded()
+let views = descendants(root)
+let buttons = views.compactMap { $0 as? NSButton }
+func button(_ name: String) -> NSButton { buttons.first { $0.title == name }! }
+let assign = button("Assign task")
+precondition(!assign.isEnabled)
+button("CA$H").performClick(nil)
+button("Titan").performClick(nil)
+precondition(assign.isEnabled && assign.title == "Assign to CA$H, Titan")
+assign.performClick(nil)
+precondition(views.compactMap { $0 as? NSTextField }.contains { $0.stringValue.hasPrefix("Write a task") })
+let editor = views.compactMap { $0 as? NSTextView }.first!
+editor.string = "Prepare a launch plan for Friday."
+let inputs = views.compactMap { $0 as? NSTextField }.filter { $0.placeholderString == "Optional instruction" }
+precondition(inputs.count == 4 && inputs[1].isEnabled && !inputs[3].isEnabled)
+inputs[1].stringValue = "Draft the announcement."
+inputs[2].stringValue = "Check the risks."
+button("Titan").performClick(nil)
+button("Titan").performClick(nil)
+root.displayIfNeeded()
+let rep = root.bitmapImageRepForCachingDisplay(in: root.bounds)!
+root.cacheDisplay(in: root.bounds, to: rep)
+try rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "/tmp/Command-card.png"))
+button("Close").performClick(nil)
+hub.openCommandCard()
+guard let reopened = hub.window.attachedSheet?.contentView else { fatalError("Card failed to reopen") }
+precondition(descendants(reopened).compactMap { $0 as? NSTextView }.contains { $0.string == "Prepare a launch plan for Friday." })
+print("Command card selection, validation, and draft retention passed.")

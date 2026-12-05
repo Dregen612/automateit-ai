@@ -44,6 +44,17 @@ jobs:
           test -n "$(/usr/libexec/PlistBuddy -c 'Print :NSSpeechRecognitionUsageDescription' "$bundle/Contents/Info.plist")"
           cp verify-mic.swift.fixture /tmp/voice-check.swift
           swift /tmp/voice-check.swift
+      - name: Exercise command card
+        run: |
+          sed '/^app.run()$/d' Relay.swift > /tmp/main.swift
+          cat verify-command.swift.fixture >> /tmp/main.swift
+          swiftc -swift-version 5 /tmp/main.swift -o /tmp/card-check
+          /tmp/card-check
+      - uses: actions/upload-artifact@v4
+        with:
+          name: command-card-${{ matrix.os }}
+          path: /tmp/Command-card.png
+          retention-days: 1
       - name: Package tested application
         run: |
           uname -m
