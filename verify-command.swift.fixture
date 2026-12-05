@@ -68,6 +68,9 @@ extension Hub {
             precondition(commandLauncher.hitTest(NSPoint(x: orb.minX, y: orb.minY)) == nil)
         }
         commandLauncher.performClick(nil)
+        precondition(ivyWindow?.isVisible == true && dictationID == nil)
+        ivyWindow?.close()
+        openCommandCard()
         root.layoutSubtreeIfNeeded()
         precondition(commandCard != nil && grid.frame == beforeGrid && !commandLauncher.routing)
         let cash = panes[1]
@@ -205,6 +208,30 @@ extension Hub {
         stopLiveContext()
         menuNeedsUpdate(pulseMenu)
         precondition(pulseMenu.items.contains { $0.title == "Sharing off" })
+        let ivyURL = URL(string:"https://web.telegram.org/a/#123")!
+        ivy.browser.loadSimulatedRequest(URLRequest(url:ivyURL), responseHTML: """
+            <form><div class="input-message-input" contenteditable="true"></div><button class="send" type="button" onclick="record()">Send</button></form>
+            <script>function record(){
+            const f=document.querySelector('[contenteditable]'), text=f.innerText.trim();
+            const id=text.match(/Relay voice request ([A-F0-9-]+)/i)[1];f.innerText='';
+            function bubble(own,value){const m=document.createElement('div'),body=document.createElement('div');m.className='Message '+own;body.className='text-content';body.innerText=value;m.append(body);document.body.append(m)}
+            bubble('own',text);bubble('',JSON.stringify({relay:id,reply:'I can draft that.',steps:[{kind:'assign',target:'Titan',text:'Check the risks'}]}))}
+            </script>
+            """)
+        try await Task.sleep(nanoseconds:600_000_000)
+        UserDefaults.standard.set(ivyURL,forKey:"start.web.telegram.org")
+        openIvyVoicePanel()
+        ivyRequest.stringValue = "Review the plan"
+        ivyAsk.performClick(nil)
+        for _ in 0..<140 where ivyJob != nil { try await Task.sleep(nanoseconds:100_000_000) }
+        precondition(ivyStatus.stringValue == "I can draft that." && proposed.count == 1 && planButton.isEnabled, "Ivy: " + ivyStatus.stringValue)
+        precondition(!ivyMic && !liveIvy && ivyRequest.stringValue.isEmpty)
+        let fake = UUID()
+        precondition(IvyAnswer.parse("{\"reply\":\"hi\",\"steps\":[],\"relay\":\"wrong\"}", id:fake) == nil)
+        liveIvy = true; ivyMic = true; dictationID = fake; transcript = "Keep this interrupted draft"
+        ivyWindow?.close()
+        precondition(!liveIvy && dictationID == nil && ivyJob == nil && ivyRequest.stringValue.contains("interrupted draft"))
+
 
 
 

@@ -711,7 +711,7 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
             'chatgpt.com':['#prompt-textarea','button[data-testid="send-button"], button#composer-submit-button[aria-label*="Send"]'],
             'claude.ai':['div[contenteditable="true"].ProseMirror','button[aria-label="Send message"], button[data-testid="send-button"]'],
             'grok.com':['textarea[placeholder], div.tiptap[contenteditable="true"]','button[aria-label="Submit"], button[aria-label="Send"]'],
-            'web.telegram.org':['.input-message-input[contenteditable="true"], #editable-message-text','button.send, button[aria-label="Send Message"]']
+            'web.telegram.org':['.input-message-input[contenteditable="true"], #editable-message-text','button.send, button.btn-send, button[aria-label="Send Message"]']
         };
         const pair = selectors[host];
         const visible = el => el.getClientRects().length > 0;
@@ -721,7 +721,7 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         const value = () => (field.value ?? field.innerText ?? '').trim();
         const existingText = field.value ?? field.textContent ?? '';
         if (value() || (assignment && existingText.length)) return "Existing draft preserved; skipped.";
-        const composer = field.closest('form') || field.parentElement?.parentElement || field;
+        const composer = (telegram && field.closest('.MessageInput, .chat-input')) || field.closest('form') || field.parentElement?.parentElement || field;
         const hasAttachment = () => !!composer.querySelector('[data-testid*="attachment"], button[aria-label*="Remove file" i], button[aria-label*="Remove attachment" i], button[aria-label*="Remove image" i], img[src^="blob:"]');
         if ((live || assignment) && hasAttachment()) return "Existing attachment preserved; skipped.";
         if ((live || assignment) && document.querySelector('button[data-testid="stop-button"],button[aria-label="Stop generating" i],button[aria-label="Stop response" i]')) return "Chat is still answering; skipped.";
@@ -793,6 +793,16 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         """#
         return try await scriptResult(script, arguments: ["expected": expected]) as? [[String: String]] ?? []
     }
+    func ivyReplies(expected: String, id: UUID) async throws -> [String] {
+        guard hasPinnedMissionURL(expected), service.url.host == "web.telegram.org" else { return [] }
+        let script = #"""
+        if(location.href !== expected) return [];
+        return [...document.querySelectorAll('.Message:not(.own) .text-content, .bubble:not(.is-out) .message')]
+          .filter(el => !el.closest('.reply,.reply-markup,.quoted-text,form,[contenteditable=true]'))
+          .map(el => (el.querySelector('pre') || el).innerText).filter(t => t.includes(id)).slice(-5);
+        """#
+        return try await scriptResult(script, arguments: ["expected": expected, "id": id.uuidString]) as? [String] ?? []
+    }
     func hasPinnedMissionURL(_ dest: String) -> Bool {
         !isDesktop && popups.isEmpty && browser.url?.absoluteString == dest &&
         browser.url?.scheme == "https" && browser.url?.host == service.url.host &&
@@ -814,8 +824,8 @@ final class CommandLauncher: NSButton {
         isBordered = false
         setButtonType(.momentaryPushIn)
         setAccessibilityRole(.button)
-        setAccessibilityLabel("Command card")
-        setAccessibilityHelp("Command K opens or hides the task card.")
+        setAccessibilityLabel("Talk to Ivy")
+        setAccessibilityHelp("Talk to Ivy. Command K opens or hides the task card.")
         focusRingType = .exterior
 
         // Four tapered currents fold around a shared center. All paths are in points.
@@ -1007,7 +1017,25 @@ struct MissionStore {
     private func marker(_ id: UUID) -> URL { directory.appendingPathComponent(id.uuidString + ".done") }
 }
 
-final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate {
+struct IvyStep: Decodable {
+    let kind: String
+    let target: String
+    let text: String?
+}
+struct IvyAnswer: Decodable {
+    let relay: String
+    let reply: String
+    let steps: [IvyStep]
+    static func parse(_ raw: String, id: UUID) -> IvyAnswer? {
+        guard raw.utf8.count <= 32000, let start = raw.firstIndex(of: "{"),
+              let end = raw.lastIndex(of: "}"), start <= end,
+              let answer = try? JSONDecoder().decode(Self.self, from: Data(raw[start...end].utf8)),
+              answer.relay == id.uuidString, !answer.reply.isEmpty, answer.steps.count <= 12 else { return nil }
+        return answer
+    }
+}
+
+final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthesizerDelegate {
     private var pulseItem: NSStatusItem?
     private let pulseMenu = NSMenu()
     private func installPulse() {
@@ -1199,7 +1227,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate {
             window.subtitle = "Next · " + item.nextStep
         } catch { NSApp.presentError(error) }
     }
-    var currentProject: String? { didSet { if oldValue != currentProject { closeCommandCard(); overlayMissions.removeAll(); if boardWindow?.isVisible == true { renderBoard() } }; if liveID != nil && oldValue != currentProject { stopLiveContext() } } }
+    var currentProject: String? { didSet { if oldValue != currentProject { ivyWindow?.close(); closeCommandCard(); overlayMissions.removeAll(); if boardWindow?.isVisible == true { renderBoard() } }; if liveID != nil && oldValue != currentProject { stopLiveContext() } } }
     @objc func scratchpad() {
         let key = currentProject.map { "project/" + $0 } ?? "unfiled"
         do {
@@ -1491,6 +1519,256 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var speechRecognizer: SFSpeechRecognizer?
     private var transcript = ""
     private var finishingVoice = false
+    private let liveIvyButton = NSButton()
+    private let planButton = NSButton()
+    private let speaker = AVSpeechSynthesizer()
+    private var speakingTurn: AVSpeechUtterance?
+    private var liveIvy = false
+    private var silenceTimer: Timer?
+    private var ivySession: UUID?
+    private var ivyJob: Task<Void, Never>?
+    private var proposed: [IvyStep] = []
+    private var boundPanes: [String] = []
+    private var ivyChat: String? {
+        let pane = panes[3], url = pane.projectURL
+        guard pane.hasPinnedMissionURL(url.absoluteString), url.host == "web.telegram.org",
+              ["/a/", "/k/", "/a", "/k"].contains(url.path),
+              let peer = url.fragment, peer.range(of: "^[1-9][0-9]*$", options: .regularExpression) != nil else { return nil }
+        return url.absoluteString
+    }
+    @objc private func ivyOrb() {
+        if commandCard != nil { closeCommandCard(); return }
+        openIvyVoicePanel()
+        if liveIvy { endIvyLive(); return }
+        guard ivyChat != nil else {
+            ivyStatus.stringValue = "Open Ivy’s private Telegram conversation in the web pane and pin it with ••• → Pin current chat as start page."
+            return
+        }
+        if ivyJob == nil && proposed.isEmpty && ivyRequest.stringValue.isEmpty { toggleIvyLive() }
+    }
+    private func endIvyLive() {
+        liveIvy = false
+        liveIvyButton.title = "Start live conversation"
+        silenceTimer?.invalidate()
+        speakingTurn = nil
+        speaker.stopSpeaking(at: .immediate)
+        if ivyMic, let id = dictationID { finishVoice(id) }
+        ivyStatus.stringValue = "Live conversation stopped."
+    }
+    @objc private func toggleIvyLive() {
+        if liveIvy { endIvyLive(); return }
+        guard ivyChat != nil, ivyJob == nil, proposed.isEmpty, dictationID == nil, ivyRequest.stringValue.isEmpty else {
+            ivyStatus.stringValue = "Pin Ivy’s private web chat and finish the current draft or plan before going live."
+            return
+        }
+        liveIvy = true
+        liveIvyButton.title = "End live conversation"
+        toggleIvyMic()
+    }
+    private func resetIvySilence(_ id: UUID) {
+        silenceTimer?.invalidate()
+        guard liveIvy, !finishingVoice else { return }
+        silenceTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: false) { [weak self] _ in
+            guard let self, self.liveIvy, self.ivyMic, self.dictationID == id, !self.finishingVoice else { return }
+            self.dictate()
+        }
+    }
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.speakingTurn === utterance else { return }
+            self.speakingTurn = nil
+            if self.liveIvy && self.ivyWindow?.isVisible == true && self.ivyChat == self.boundPanes.last && self.proposed.isEmpty {
+                self.toggleIvyMic()
+            } else if self.liveIvy { self.endIvyLive() }
+        }
+    }
+    @objc private func askIvy() {
+        let words = ivyRequest.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard ivyJob == nil, !sending, !ivyMic, !words.isEmpty else { return }
+        guard let url = ivyChat else { endIvyLive(); ivyStatus.stringValue = "Open and pin Ivy’s private Telegram web chat first."; return }
+        let id = UUID(), project = currentProject
+        let tools = workflowItems.map { $0.0 }.joined(separator: ", ")
+        let prompt = """
+        Relay voice request \(id.uuidString). You are the user's existing Hermes Ivy. Answer briefly for speech. For local actions propose steps for the user to review. Reply with a single JSON object {"relay":"\(id.uuidString)","reply":"your spoken reply","steps":[]}. Each optional step has kind "assign" or "read", target the exact agent name (Claude, CA$H, Titan, Ivy), and text with instructions. Or kind "tool", target one exact Relay tool: \(tools). Never claim a proposed step has run. Use your configured model for planning.
+        Request: \(words)
+        """
+        guard prompt.utf16.count <= 4000 else { endIvyLive(); ivyStatus.stringValue = "Shorten this turn to fit a Telegram message."; return }
+        boundPanes = panes.map { $0.syncIdentity }
+        ivySession = id
+        proposed = []
+        planButton.isEnabled = false
+        ivyAsk.isEnabled = false
+        ivyTalk.isEnabled = false
+        ivyStatus.stringValue = "Sending to Ivy…"
+        ivyJob = Task { @MainActor in
+            defer {
+                if ivySession == id { ivyJob = nil; ivyAsk.isEnabled = true; ivyTalk.isEnabled = true }
+            }
+            do {
+                let delivery = try await panes[3].submit(prompt, expected: url, command: true)
+                guard ivySession == id, currentProject == project, ivyChat == url else { return }
+                guard delivery.hasPrefix("Sent ·") || delivery.hasPrefix("Unconfirmed ·") else {
+                    endIvyLive(); ivyStatus.stringValue = delivery; return
+                }
+                ivyStatus.stringValue = delivery + " Waiting for Ivy…"
+                for _ in 0..<120 {
+                    try await Task.sleep(nanoseconds: 750_000_000)
+                    guard ivySession == id, currentProject == project, ivyChat == url else { break }
+                    let replies = try await panes[3].ivyReplies(expected: url, id: id)
+                    guard ivySession == id, currentProject == project, ivyChat == url else { return }
+                    if let answer = replies.compactMap({ IvyAnswer.parse($0, id: id) }).last {
+                        proposed = answer.steps
+                        if ivyRequest.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) == words { ivyRequest.stringValue = "" }
+                        planButton.isEnabled = !proposed.isEmpty
+                        let liveWhenAsking = liveIvy
+                        if !proposed.isEmpty && liveIvy { endIvyLive() }
+                        ivyStatus.stringValue = answer.reply
+                        if liveWhenAsking {
+                            let utterance = AVSpeechUtterance(string: answer.reply)
+                            speakingTurn = utterance
+                            speaker.speak(utterance)
+                        }
+                        return
+                    }
+                }
+                if ivySession == id { endIvyLive(); ivyStatus.stringValue = "No linked reply. Inspect Ivy’s Telegram chat before asking again." }
+            } catch {
+                if ivySession == id { endIvyLive(); ivyStatus.stringValue = "Connection interrupted. Check Ivy’s chat for the request." }
+            }
+        }
+    }
+    @objc private func reviewIvyPlan() {
+        guard !proposed.isEmpty, let destination = ivyChat, boundPanes.last == destination else { return }
+        let project = currentProject, session = ivySession
+        let choices = proposed.map { $0.kind + " · " + $0.target + " · " + ($0.text ?? "") }
+        guard let index = choose("Review Ivy’s next action", choices, button: "Review"), proposed.indices.contains(index) else { return }
+        let step = proposed[index]
+        if step.kind == "tool", let tool = workflowItems.first(where: { $0.0 == step.target }) {
+            guard review("Open Relay tool?", text: tool.0, confirm: "Open tool") != nil else { return }
+            proposed.remove(at: index); planButton.isEnabled = !proposed.isEmpty
+            let sender = NSMenuItem(title: tool.0, action: tool.1, keyEquivalent: "")
+            NSApp.sendAction(tool.1, to: self, from: sender)
+            return
+        }
+        guard ["assign", "read"].contains(step.kind), let i = panes.firstIndex(where: { $0.service.name == step.target }),
+              boundPanes.indices.contains(i), panes[i].syncIdentity == boundPanes[i] else {
+            ivyStatus.stringValue = "Unsupported action or changed destination. Ask Ivy for a new plan."; return
+        }
+        let pane = panes[i], expected = pane.syncIdentity
+        guard pane.isDesktop || pane.hasPinnedMissionURL(expected) else { ivyStatus.stringValue = "Pin the intended chat and request a fresh plan."; return }
+        guard !sending else { return }
+        sending = true
+        planButton.isEnabled = false
+        Task { @MainActor in
+            defer { sending = false; planButton.isEnabled = !proposed.isEmpty }
+            guard ivyChat == destination, currentProject == project, pane.syncIdentity == expected, proposed.indices.contains(index) else { return }
+            do {
+                let read = step.kind == "read"
+                var message = step.text ?? ""
+                if read {
+                    guard let script = Bundle.main.url(forResource: "Capture", withExtension: "js") else { return }
+                    message = try await pane.contextText(String(contentsOf: script, encoding: .utf8))
+                }
+                guard ivySession == session, !message.isEmpty, ivyChat == destination, currentProject == project, pane.syncIdentity == expected,
+                      let approved = review(read ? "Share this excerpt from " + step.target + " with Ivy?" : "Assign to " + step.target + "?", text: message, confirm: read ? "Share with Ivy" : (pane.isDesktop ? "Copy and focus" : "Send assignment"), editable: true),
+                      !approved.isEmpty, ivySession == session, ivyChat == destination, currentProject == project, pane.syncIdentity == expected, proposed.indices.contains(index) else { return }
+                proposed.remove(at: index)
+                let result: String
+                if !read && pane.isDesktop {
+                    NSPasteboard.general.clearContents()
+                    guard NSPasteboard.general.setString(approved, forType: .string) else { ivyStatus.stringValue = "Clipboard unavailable."; return }
+                    pane.focus(); result = "Copied · paste and send manually."
+                } else {
+                    result = try await (read ? panes[3] : pane).submit(read ? "[Relay excerpt from " + step.target + "]\n" + approved : approved, expected: read ? destination : expected, command: true)
+                }
+                recordMission(MissionAssignment(id: UUID(), project: project, task: approved, instruction: "Ivy · " + step.kind, agent: read ? "Ivy" : step.target, destination: read ? destination : (pane.isDesktop ? nil : expected), date: Date(), receipt: result))
+                ivyStatus.stringValue = result
+            } catch { ivyStatus.stringValue = "Unconfirmed · inspect the destination chat." }
+        }
+    }
+
+    private var ivyMic = false
+    private let ivyRequest = NSTextField()
+    private let ivyStatus = NSTextField(wrappingLabelWithString: "")
+    private let ivyTalk = NSButton()
+    private var ivyWindow: NSWindow?
+    private let ivyAsk = NSButton()
+    private var ivyProjectDrafts: [String: String] = [:]
+    private var ivyDraftProject: String?
+    private func openIvyVoicePanel() {
+        if ivyWindow == nil {
+            let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 300),
+                styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            panel.title = "Ivy"
+            panel.isReleasedWhenClosed = false
+            let content = NSStackView()
+            content.orientation = .vertical
+            content.alignment = .leading
+            content.spacing = 12
+            content.edgeInsets = NSEdgeInsets(top: 18, left: 20, bottom: 18, right: 20)
+            let heading = NSTextField(labelWithString: "Talk to Ivy")
+            heading.font = .systemFont(ofSize: 24, weight: .semibold)
+            content.addArrangedSubview(heading)
+            ivyRequest.placeholderString = "Speak or type your request"
+            ivyRequest.setAccessibilityLabel("Request for Ivy")
+            content.addArrangedSubview(ivyRequest)
+            ivyRequest.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -40).isActive = true
+            ivyTalk.title = "Talk to Ivy"
+            ivyTalk.target = self
+            ivyTalk.action = #selector(toggleIvyMic)
+            ivyTalk.bezelStyle = .rounded
+            speaker.delegate = self
+            liveIvyButton.title = "Start live conversation"
+            liveIvyButton.target = self
+            liveIvyButton.action = #selector(toggleIvyLive)
+            planButton.title = "Review actions…"
+            planButton.target = self
+            planButton.action = #selector(reviewIvyPlan)
+            planButton.isEnabled = false
+            ivyAsk.target = self
+            ivyAsk.action = #selector(askIvy)
+            ivyAsk.title = "Ask Ivy"
+            ivyAsk.bezelStyle = .rounded
+            ivyAsk.keyEquivalent = "\r"
+            content.addArrangedSubview(NSStackView(views: [ivyTalk, ivyAsk, planButton]))
+            content.addArrangedSubview(liveIvyButton)
+            ivyStatus.font = .systemFont(ofSize: 12)
+            content.addArrangedSubview(ivyStatus)
+            ivyStatus.widthAnchor.constraint(equalTo: ivyRequest.widthAnchor).isActive = true
+            panel.contentView = content
+            panel.center()
+            ivyWindow = panel
+            NotificationCenter.default.addObserver(self, selector: #selector(ivyPanelClosing), name: NSWindow.willCloseNotification, object: panel)
+        }
+        let key = currentProject.map { "project:" + $0 } ?? "unfiled"
+        if ivyDraftProject != key {
+            if let old = ivyDraftProject { ivyProjectDrafts[old] = ivyRequest.stringValue }
+            proposed = []; planButton.isEnabled = false
+            ivyDraftProject = key
+            ivyRequest.stringValue = ivyProjectDrafts[key] ?? ""
+            ivyStatus.stringValue = ""
+        }
+        ivyWindow?.subtitle = projectLabel
+        ivyWindow?.makeKeyAndOrderFront(nil)
+    }
+    @objc private func ivyPanelClosing() {
+        endIvyLive()
+        ivySession = nil; ivyJob?.cancel(); ivyJob = nil
+        ivyAsk.isEnabled = true; ivyTalk.isEnabled = true
+    }
+    @objc private func toggleIvyMic() {
+        if speakingTurn != nil || ivyJob != nil {
+            ivyStatus.stringValue = "Wait for Ivy’s turn to finish or end the conversation."
+            return
+        }
+        if dictationID != nil && !ivyMic {
+            ivyStatus.stringValue = "Finish shared-draft dictation first."
+            return
+        }
+        ivyMic = true
+        ivyTalk.title = "Stop listening"
+        dictate()
+    }
 
     @objc func dictate() {
         if let id = dictationID {
@@ -1539,7 +1817,11 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let detail = error?.localizedDescription
                 DispatchQueue.main.async {
                     guard let self, self.dictationID == id else { return }
-                    if let text { self.transcript = text }
+                    if let text {
+                        if self.ivyMic && self.liveIvy && !text.isEmpty && self.transcript != text { self.resetIvySilence(id) }
+                        self.transcript = text
+                        if self.ivyMic { self.ivyStatus.stringValue = "Listening · " + String(text.suffix(140)) }
+                    }
                     if final || detail != nil {
                         let problem = self.finishingVoice && !self.transcript.isEmpty ? nil : detail
                         self.finishVoice(id, problem: problem)
@@ -1552,7 +1834,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 engine.prepare()
                 try engine.start()
                 mic.title = "Stop mic"
-                window.subtitle = "Listening · click Stop mic to add your words to the shared draft"
+                window.subtitle = ivyMic ? "Listening for Ivy · click the orb again to stop" : "Listening · click Stop mic to add your words to the shared draft"
             } catch { finishVoice(id, problem: error.localizedDescription) }
         }
     }
@@ -1577,6 +1859,19 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate {
         finishingVoice = false
         mic.title = "Dictate"
         mic.isEnabled = true
+        if ivyMic {
+            ivyMic = false
+            silenceTimer?.invalidate()
+            ivyTalk.title = "Talk to Ivy"
+            if !words.isEmpty {
+                ivyRequest.stringValue += (ivyRequest.stringValue.isEmpty ? "" : " ") + words
+            }
+            if liveIvy && problem == nil && !words.isEmpty { askIvy(); return }
+            if liveIvy { endIvyLive() }
+            ivyStatus.stringValue = problem ?? "Review your words, then choose Ask Ivy."
+            window.subtitle = ivyStatus.stringValue
+            return
+        }
         if !words.isEmpty {
             let existing = draft.stringValue
             let separator = existing.isEmpty || existing.last?.isWhitespace == true ? "" : " "
@@ -1587,6 +1882,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let problem { notice("Microphone input", problem) }
     }
     @objc func stopVoiceOnClose(_ notification: Notification) {
+        ivyWindow?.close()
         if let id = dictationID { finishVoice(id) }
         if liveID != nil { stopLiveContext() }
     }
@@ -2356,14 +2652,14 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func workflowMenu() {
         let menu = NSMenu()
-        let items: [(String, Selector)] = [
+        let items = workflowItems
+        for (name, action) in items { menu.addItem(withTitle: name, action: action, keyEquivalent: "").target = self }
+        menu.popUp(positioning: nil, at: .zero, in: workflowButton)
+    }
+    private var workflowItems: [(String, Selector)] { [
             ("Follow CA$H…", #selector(followCash)), ("Mission Board…", #selector(missionBoard)), ("Live context…", #selector(configureLive)), ("Copy four-pane image…", #selector(copyGrid)), ("Visual guide…", #selector(showGuide)), ("Prompt templates…", #selector(templates(_:))), ("Add Desktop Window…", #selector(pickDesktopPane)), ("Ask checked chats…", #selector(askAll)), ("Resume project", #selector(resumeProject)),
             ("Answer board…", #selector(answerBoard)), ("Action inbox…", #selector(inbox)), ("Preview Ivy briefing…", #selector(briefIvy)),
             ("Search all project notes…", #selector(searchNotes)), ("Ask about this workspace…", #selector(askNotes))]
-        for (name, action) in items {
-            menu.addItem(withTitle: name, action: action, keyEquivalent: "").target = self
-        }
-        menu.popUp(positioning: nil, at: .zero, in: workflowButton)
     }
     @objc func pickDesktopPane() {
         guard let i = choose("Which pane should show the desktop window?", panes.map { $0.service.name }, button: "Choose window") else { return }
@@ -2839,8 +3135,8 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         commandLauncher.title = "Command"
         commandLauncher.target = self
-        commandLauncher.action = #selector(openCommandCard)
-        commandLauncher.toolTip = "Show or hide the command card (⌘K)"
+        commandLauncher.action = #selector(ivyOrb)
+        commandLauncher.toolTip = "Talk to Ivy · ⌘K opens Command"
         commandLauncher.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(commandLauncher)
         NSLayoutConstraint.activate([commandLauncher.widthAnchor.constraint(equalToConstant: 54),
