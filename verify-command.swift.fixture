@@ -241,6 +241,12 @@ extension Hub {
         let savedPins = try ProjectLibrary.load(from: libraryURL).pins.filter { $0.project == currentProject && $0.source == "Ivy conversation" }
         precondition(savedPins.filter { $0.quote == full }.count == 1 && savedPins.contains { $0.quote == "I can draft that." })
         precondition(!ivyMic && !liveIvy && ivyRequest.stringValue.isEmpty)
+        taskEditor.string = "Plan the next release."
+        briefOnly.state = .on
+        let recipientsBeforePin = agentChecks.map { $0.state }
+        stageAnswerPin(savedPins.first { $0.quote == full }!)
+        precondition(commandCard != nil && briefOnly.state == .off && recipientsBeforePin == agentChecks.map { $0.state })
+        precondition(taskEditor.string == "Plan the next release.\n\nFrom Ivy conversation\n" + full)
         let fake = UUID()
         precondition(IvyAnswer.parse("{\"reply\":\"hi\",\"steps\":[],\"relay\":\"wrong\"}", id:fake) == nil)
         liveIvy = true; ivyMic = true; dictationID = fake; transcript = "Keep this interrupted draft"

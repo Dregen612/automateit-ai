@@ -1156,21 +1156,38 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
             alert.messageText = "Answer board · " + projectLabel
             alert.accessoryView = columns
             alert.addButton(withTitle: "Close")
-            if pins.count > 1 { alert.addButton(withTitle: "Draft follow-up…") }
-            alert.addButton(withTitle: "Remove left pin")
-            let result = alert.runModal()
-            if result == .alertFirstButtonReturn { return }
-            if pins.count > 1 && result == .alertSecondButtonReturn {
+            let handoff = alert.addButton(withTitle: pins.count > 1 ? "Assign left pin…" : "Assign pin…")
+            let compare = pins.count > 1 ? alert.addButton(withTitle: "Draft follow-up…") : nil
+            let remove = alert.addButton(withTitle: "Remove left pin")
+            let index = alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+            guard alert.buttons.indices.contains(index) else { return }
+            let clicked = alert.buttons[index]
+            if clicked === handoff {
+                stageAnswerPin(left.selected)
+            } else if clicked === compare {
                 guard left.picker.indexOfSelectedItem != right.picker.indexOfSelectedItem else {
                     notice("Choose two different pins", "Use the menus above the passages to pick a pair."); return
                 }
                 compareAnswers(left.selected, right.selected)
-            } else if result.rawValue == NSApplication.ModalResponse.alertSecondButtonReturn.rawValue + (pins.count > 1 ? 1 : 0) {
+            } else if clicked === remove {
                 let sourceIndex = Array(indexes)[left.picker.indexOfSelectedItem]
                 library.pins.remove(at: sourceIndex)
                 try library.save(to: libraryURL)
             }
         } catch { NSApp.presentError(error) }
+    }
+    private func stageAnswerPin(_ pin: AnswerPin) {
+        guard pin.project == currentProject else { return }
+        boardCommand()
+        guard commandCard != nil else { return }
+        briefOnly.state = .off
+        let citation = "From " + pin.source + "\n" + pin.quote + (pin.link.map { "\n" + $0 } ?? "")
+        if !taskEditor.string.isEmpty { taskEditor.string += "\n\n" }
+        taskEditor.string += citation
+        refreshCommand()
+        window.makeFirstResponder(taskEditor)
+        taskEditor.setSelectedRange(NSRange(location: taskEditor.string.utf16.count, length: 0))
+        commandStatus.stringValue = "Add your instructions, check the recipients, then choose Assign."
     }
     func compareAnswers(_ first: AnswerPin, _ second: AnswerPin) {
         let project = currentProject
