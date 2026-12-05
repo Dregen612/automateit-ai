@@ -1127,13 +1127,15 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
         let source = pane.syncLabel
         let link = pane.isDesktop ? nil : pane.projectURL.absoluteString
         do {
-            var library = try ProjectLibrary.load(from: libraryURL)
-            if !library.pins.contains(where: { $0.project == currentProject && $0.source == source && $0.quote == quote && $0.link == link }) {
-                library.pins.append(AnswerPin(project: currentProject, source: source, link: link, quote: quote))
-                try library.save(to: libraryURL)
-            }
+            try saveAnswerPin(quote, source: source, link: link)
             window.subtitle = "Answer pinned · " + projectLabel
         } catch { NSApp.presentError(error) }
+    }
+    private func saveAnswerPin(_ quote: String, source: String, link: String?) throws {
+        var library = try ProjectLibrary.load(from: libraryURL)
+        guard !library.pins.contains(where: { $0.project == currentProject && $0.source == source && $0.quote == quote && $0.link == link }) else { return }
+        library.pins.append(AnswerPin(project: currentProject, source: source, link: link, quote: quote))
+        try library.save(to: libraryURL)
     }
     @objc func answerBoard() {
         do {
@@ -1759,6 +1761,17 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
     private let ivyRequest = NSTextField()
     private var ivyExchanges: [String?: [String]] = [:]
     private let ivyHistory = NSTextView()
+    private let pinIvyButton = NSButton()
+    @objc private func pinIvyPassage() {
+        guard let latest = ivyExchanges[currentProject]?.last else { return }
+        let selection = ivyHistory.selectedRange()
+        let text = selection.length == 0 ? latest : (ivyHistory.string as NSString).substring(with: selection)
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        do {
+            try saveAnswerPin(text, source: "Ivy conversation", link: nil)
+            ivyStatus.stringValue = "Saved to the answer board · " + projectLabel
+        } catch { NSApp.presentError(error) }
+    }
     private func recordIvyExchange(request: String, reply: String) {
         var exchanges = ivyExchanges[currentProject] ?? []
         exchanges.append("You\n" + request + "\n\nIvy\n" + reply)
@@ -1767,6 +1780,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
     }
     private func refreshIvyHistory() {
         let entries = ivyExchanges[currentProject] ?? []
+        pinIvyButton.isEnabled = !entries.isEmpty
         ivyHistory.string = entries.isEmpty ? "Your first exchange will appear here when Ivy replies." : entries.joined(separator: "\n\n────────\n\n")
         ivyHistory.scrollRangeToVisible(NSRange(location: ivyHistory.string.utf16.count, length: 0))
     }
@@ -1822,7 +1836,12 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
             ivyStatus.widthAnchor.constraint(equalTo: ivyRequest.widthAnchor).isActive = true
             let historyHeading = NSTextField(labelWithString: "Recent conversation")
             historyHeading.font = .systemFont(ofSize: 13, weight: .semibold)
-            content.addArrangedSubview(historyHeading)
+            pinIvyButton.title = "Pin to board"
+            pinIvyButton.target = self
+            pinIvyButton.action = #selector(pinIvyPassage)
+            pinIvyButton.toolTip = "Save the selected text, or the latest exchange if nothing is selected."
+            let board = NSButton(title: "Open board", target: self, action: #selector(answerBoard))
+            content.addArrangedSubview(NSStackView(views: [historyHeading, pinIvyButton, board]))
             let scroll = NSScrollView()
             scroll.hasVerticalScroller = true
             scroll.borderType = .bezelBorder

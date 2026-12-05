@@ -230,7 +230,16 @@ extension Hub {
         for _ in 0..<140 where ivyJob != nil { try await Task.sleep(nanoseconds:100_000_000) }
         precondition(ivyStatus.stringValue == "I can draft that." && proposed.count == 1 && planButton.isEnabled, "Ivy: " + ivyStatus.stringValue)
         precondition(ivyHistory.string == "You\nReview the plan\n\nIvy\nI can draft that.")
-        precondition(ivyExchanges[currentProject]?.count == 1)
+        precondition(ivyExchanges[currentProject]?.count == 1 && pinIvyButton.isEnabled)
+        ivyHistory.setSelectedRange(NSRange(location: 0, length: 0))
+        pinIvyButton.performClick(nil)
+        pinIvyButton.performClick(nil)
+        let full = ivyHistory.string
+        let replyRange = (full as NSString).range(of: "I can draft that.")
+        ivyHistory.setSelectedRange(replyRange)
+        pinIvyButton.performClick(nil)
+        let savedPins = try ProjectLibrary.load(from: libraryURL).pins.filter { $0.project == currentProject && $0.source == "Ivy conversation" }
+        precondition(savedPins.filter { $0.quote == full }.count == 1 && savedPins.contains { $0.quote == "I can draft that." })
         precondition(!ivyMic && !liveIvy && ivyRequest.stringValue.isEmpty)
         let fake = UUID()
         precondition(IvyAnswer.parse("{\"reply\":\"hi\",\"steps\":[],\"relay\":\"wrong\"}", id:fake) == nil)
