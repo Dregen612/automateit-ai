@@ -1,0 +1,15 @@
+name: Relay Mac launch
+on: [push]
+permissions:
+  contents: read
+jobs:
+  launch:
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and open
+        run: |
+          bash Install.command
+          sleep 8
+          pgrep -x Relay
