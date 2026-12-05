@@ -844,9 +844,10 @@ final class CommandLauncher: NSButton {
     private var capsule: NSBezierPath {
         NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 2), xRadius: 20, yRadius: 20)
     }
+    override var acceptsFirstResponder: Bool { true }
     override func drawFocusRingMask() { capsule.fill() }
     override func draw(_ dirtyRect: NSRect) {
-        let alpha: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 1 : 0.94
+        let alpha: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 1 : 0.77
         let violet = NSColor(srgbRed: hovered ? 0.28 : 0.20, green: 0.14, blue: 0.35, alpha: alpha)
         let ink = NSColor(srgbRed: 0.04, green: 0.11, blue: 0.13, alpha: alpha)
         NSGradient(starting: violet, ending: ink)?.draw(in: capsule, angle: 0)
@@ -1773,7 +1774,7 @@ final class Hub: NSObject, NSApplicationDelegate {
 
     @objc func openCommandCard() {
         if commandCard != nil { closeCommandCard(); return }
-        guard !sending, window.attachedSheet == nil, let root = window.contentView else { return }
+        guard window.attachedSheet == nil, let root = window.contentView else { return }
         let background = NSVisualEffectView()
         commandCard = background
         background.setAccessibilityLabel("Command card")
@@ -2477,7 +2478,19 @@ final class Hub: NSObject, NSApplicationDelegate {
         commandLauncher.action = #selector(openCommandCard)
         commandLauncher.toolTip = "Show or hide the command card (⌘K)"
         commandLauncher.translatesAutoresizingMaskIntoConstraints = false
+        let glass = NSVisualEffectView()
+        glass.material = .hudWindow
+        glass.blendingMode = .withinWindow
+        glass.state = .active
+        glass.wantsLayer = true
+        glass.layer?.cornerRadius = 18
+        glass.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(commandLauncher)
+        root.addSubview(glass, positioned: .below, relativeTo: commandLauncher)
+        NSLayoutConstraint.activate([glass.leadingAnchor.constraint(equalTo: commandLauncher.leadingAnchor, constant: 2),
+            glass.trailingAnchor.constraint(equalTo: commandLauncher.trailingAnchor, constant: -2),
+            glass.topAnchor.constraint(equalTo: commandLauncher.topAnchor, constant: 2),
+            glass.bottomAnchor.constraint(equalTo: commandLauncher.bottomAnchor, constant: -2)])
         NSLayoutConstraint.activate([commandLauncher.trailingAnchor.constraint(equalTo: grid.trailingAnchor, constant: -10),
             commandLauncher.bottomAnchor.constraint(equalTo: grid.bottomAnchor, constant: -7),
             commandLauncher.widthAnchor.constraint(equalToConstant: 121),
