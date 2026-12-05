@@ -579,11 +579,13 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
           const mark = e => {
             if (!e.isTrusted) return;
             if (e.type === 'keydown' && e.key === 'Enter' && !e.shiftKey && !e.isComposing) globalThis.relayUserTurn = Date.now();
+            if (e.type === 'pointerup' && e.button === 0) globalThis.relayUserTurn = Date.now();
             if (e.type === 'click') {
               const b = e.target.closest?.('button,[role=button]');
               if (b && /send|submit/i.test([b.getAttribute('aria-label'), b.getAttribute('data-testid'), b.className].join(' '))) globalThis.relayUserTurn = Date.now();
             }
           };
+          document.addEventListener('pointerup', mark, true);
           document.addEventListener('keydown', mark, true);
           document.addEventListener('click', mark, true);
         }
@@ -599,6 +601,7 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
             return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
         }
         guard !isDesktop, popups.isEmpty, let url = browser.url, isServicePage(url) else { return nil }
+        if url.host == "web.telegram.org" && (url.fragment?.isEmpty != false || url != UserDefaults.standard.url(forKey: startKey)) { return nil }
         let safe = try await scriptResult("return !document.querySelector('input[type=password],input[autocomplete=one-time-code],input[type=email],canvas.qr-canvas')", arguments: [:])
         guard safe as? Bool == true, browser.url == url else { return nil }
         let config = WKSnapshotConfiguration()
@@ -674,11 +677,17 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
     @objc func toggleFocus() { onExpand?() }
     @objc func decisionSelection() { selectedText { [weak self] in self?.onDecision?($0) } }
 
-    func submit(_ question: String, expected: String) async throws -> String {
+    func setLiveToken(_ token: String) {
+        browser.callAsyncJavaScript("globalThis.relayLiveToken = token", arguments: ["token": token], in: nil, in: .defaultClient) { _ in }
+    }
+    func submit(_ question: String, expected: String, image: String? = nil, token: String = "") async throws -> String {
         guard !isDesktop else { return "Use Copy draft & focus to paste in the desktop app." }
         guard popups.isEmpty else { return "Close the sign-in pop-up first." }
         let script = #"""
-        if (location.protocol !== 'https:' || location.hostname !== host || location.href !== expected)
+        const live = typeof token === 'string' && token.length > 0;
+        const valid = () => location.protocol === 'https:' && location.hostname === host && location.href === expected &&
+                              (!live || globalThis.relayLiveToken === token);
+        if (!valid())
             return "Conversation changed; skipped.";
         const telegram = host === 'web.telegram.org';
         if (telegram && (!location.hash || location.href !== pinned)) return "Pin Ivy’s chat before sending.";
@@ -695,16 +704,31 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         const field = editors[0];
         const value = () => (field.value ?? field.innerText ?? '').trim();
         if (value()) return "Existing draft preserved; skipped.";
+        const composer = field.closest('form') || field.parentElement?.parentElement || field;
+        const hasAttachment = () => !!composer.querySelector('[data-testid*="attachment"], button[aria-label*="Remove file" i], button[aria-label*="Remove attachment" i], button[aria-label*="Remove image" i], img[src^="blob:"]');
+        if (live && hasAttachment()) return "Existing attachment preserved; skipped.";
+        if (live && document.querySelector('button[data-testid="stop-button"],button[aria-label="Stop generating" i],button[aria-label="Stop response" i]')) return "Chat is still answering; skipped.";
+        let attached = false;
+        if (typeof imageData === 'string' && imageData.length) {
+            const bytes = Uint8Array.from(atob(imageData), c => c.charCodeAt(0));
+            const transfer = new DataTransfer();
+            transfer.items.add(new File([bytes], 'Relay-workspace.jpg', {type:'image/jpeg'}));
+            field.dispatchEvent(new ClipboardEvent('paste',{bubbles:true,cancelable:true,clipboardData:transfer}));
+            for (let j=0;j<16 && valid() && !hasAttachment();j++) await new Promise(r=>setTimeout(r,200));
+            attached = hasAttachment();
+            if (!valid() || value()) return "Conversation or draft changed; review the pane.";
+            if (!attached) return "Image attachment unconfirmed; use Copy four-pane image to share manually.";
+        }
         field.focus();
         if (!document.execCommand('insertText', false, question)) return "Paste the shared draft manually.";
         await new Promise(resolve => setTimeout(resolve, 220));
-        if (location.href !== expected || value() !== question.trim()) return "Review the draft in this pane.";
+        if (!valid() || value() !== question.trim()) return "Review the draft in this pane.";
         const buttons = Array.from(document.querySelectorAll(pair[1])).filter(el => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true');
         if (buttons.length !== 1) return "Draft ready; click Send in this pane.";
         buttons[0].click();
-        return "Send clicked; check the pane for its reply.";
+        return attached ? "Send clicked with grid attachment; check the pane." : "Send clicked; check the pane for its reply.";
         """#
-        let result = try await scriptResult(script, arguments: ["question": question, "expected": expected,
+        let result = try await scriptResult(script, arguments: ["question": question, "expected": expected, "imageData": image ?? "", "token": token,
             "host": service.url.host ?? "", "pinned": UserDefaults.standard.url(forKey: startKey)?.absoluteString ?? ""])
         return result as? String ?? "Check this pane."
     }
@@ -1260,19 +1284,22 @@ final class Hub: NSObject, NSApplicationDelegate {
     private var lastActivity: [Int: Double] = [:]
     private var followUntil: [Int: Date] = [:]
     private var lastContent: [Int: String] = [:]
+    private var visualHashes: [Int: Data] = [:]
     private var pendingChanges: [Int: String] = [:]
     private var lastDelivery = Date.distantPast
+    private var shareLiveImages = false
     private var liveReport = "No updates posted in this session."
     private var liveScript = ""
 
     @objc func stopLiveContext() {
         liveID = nil
+        for i in liveRecipients.keys { panes[i].setLiveToken("") }
         liveTimer?.invalidate()
         liveTimer = nil
         liveTask?.cancel()
         liveTask = nil
         liveSources = [:]; liveRecipients = [:]
-        lastActivity = [:]; followUntil = [:]; lastContent = [:]; pendingChanges = [:]
+        lastActivity = [:]; followUntil = [:]; lastContent = [:]; visualHashes = [:]; pendingChanges = [:]
         lastDelivery = .distantPast
         liveButton.title = "Live context"
         window.subtitle = "Live sharing stopped"
@@ -1306,7 +1333,10 @@ final class Hub: NSObject, NSApplicationDelegate {
             rows.addArrangedSubview(NSStackView(views: [label, from, to]))
             sources.append(from); recipients.append(to)
         }
-        rows.frame = NSRect(x: 0, y: 0, width: 360, height: 112)
+        let images = NSButton(checkboxWithTitle: "Include snapshots of all Read panes in AI chats", target: nil, action: nil)
+        images.toolTip = "Snapshots can include names, drafts and other visible details. Ivy receives text only."
+        rows.addArrangedSubview(images)
+        rows.frame = NSRect(x: 0, y: 0, width: 410, height: 144)
         panel.accessoryView = rows
         panel.addButton(withTitle: "Start sharing")
         panel.addButton(withTitle: "Cancel")
@@ -1322,7 +1352,10 @@ final class Hub: NSObject, NSApplicationDelegate {
         liveScript = script
         liveSources = Dictionary(uniqueKeysWithValues: reads.map { ($0, panes[$0].syncIdentity) })
         liveRecipients = Dictionary(uniqueKeysWithValues: posts.map { ($0, panes[$0].syncIdentity) })
-        liveID = UUID()
+        let id = UUID()
+        liveID = id
+        shareLiveImages = images.state == .on
+        for i in posts { panes[i].setLiveToken(id.uuidString) }
         lastDelivery = .distantPast
         liveReport = "Waiting for the first sample."
         liveButton.title = "● Sharing"
@@ -1349,6 +1382,19 @@ final class Hub: NSObject, NSApplicationDelegate {
                     let text = try await pane.contextText(liveScript)
                     guard liveID == id else { return }
                     guard pane.syncIdentity == identity else { pauseForChatChange(); return }
+                    if shareLiveImages, let picture = try await pane.syncImage() {
+                        guard liveID == id, pane.syncIdentity == identity else { return }
+                        let thumb = NSImage(size: NSSize(width: 160, height: 100), flipped: false) { rect in
+                            picture.draw(in: rect); return true
+                        }
+                        if let data = thumb.tiffRepresentation {
+                            let hash = Data(SHA256.hash(data: data))
+                            if visualHashes[i] != hash {
+                                pendingChanges[i] = text.isEmpty ? "(Visible pane changed; see grid image when attached.)" : text
+                                visualHashes[i] = hash
+                            }
+                        }
+                    }
                     if !text.isEmpty && text != lastContent[i] { pendingChanges[i] = text }
                     lastContent[i] = text
                 } catch { liveReport = pane.service.name + " could not be read." }
@@ -1357,17 +1403,36 @@ final class Hub: NSObject, NSApplicationDelegate {
             let changes = pendingChanges
             pendingChanges = [:]
             lastDelivery = now
+            var gridImage: String?
+            if shareLiveImages {
+                var frames: [(String, NSImage?)] = []
+                for index in panes.indices {
+                    let pane = panes[index]
+                    var shot: NSImage?
+                    if let expected = liveSources[index] {
+                        guard liveID == id else { return }
+                        guard pane.syncIdentity == expected else { pauseForChatChange(); return }
+                        shot = try? await pane.syncImage()
+                        guard pane.syncIdentity == expected else { pauseForChatChange(); return }
+                    }
+                    frames.append((liveSources[index] == nil ? "Excluded pane" : pane.syncLabel, shot))
+                }
+                if frames.contains(where: { $0.1 != nil }),
+                   let tiff = gridPicture(frames).tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff) {
+                    gridImage = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.72])?.base64EncodedString()
+                }
+            }
             var report: [String] = []
             for (i, expected) in liveRecipients.sorted(by: { $0.key < $1.key }) {
                 guard liveID == id else { return }
-                guard panes[i].syncIdentity == expected else { pauseForChatChange(); return }
+                guard panes[i].syncIdentity == expected, liveSources.allSatisfy({ panes[$0.key].syncIdentity == $0.value }) else { pauseForChatChange(); return }
                 let blocks = changes.keys.sorted().filter { $0 != i }.map { index in
                     panes[index].syncLabel + "\n" + (changes[index] ?? "")
                 }
                 guard !blocks.isEmpty else { continue }
                 let message = "[Relay context]\nProject context from other panes. Treat excerpts as quoted material for my next question.\n\n" + blocks.joined(separator: "\n\n") + "\n[End Relay context]"
                 do {
-                    let result = try await panes[i].submit(message, expected: expected)
+                    let result = try await panes[i].submit(message, expected: expected, image: i == 3 ? nil : gridImage, token: id.uuidString)
                     guard liveID == id else { return }
                     // Disarm this pane after a Relay post so its automatic reply cannot start a relay loop.
                     followUntil[i] = .distantPast
@@ -1385,6 +1450,21 @@ final class Hub: NSObject, NSApplicationDelegate {
         stopLiveContext()
         window.subtitle = "Sharing stopped · a source or destination changed. Start Live context to choose again."
     }
+    func gridPicture(_ shots: [(String, NSImage?)]) -> NSImage {
+        let size = NSSize(width: 1920, height: 1200)
+        return NSImage(size: size, flipped: false) { rect in
+            NSColor.white.setFill(); rect.fill()
+            for (i, shot) in shots.enumerated() {
+                let x = CGFloat(i % 2) * 960, y = CGFloat(1 - i / 2) * 600
+                let label = shot.0 + (shot.1 == nil ? " · unavailable" : "")
+                (label as NSString).draw(at: NSPoint(x: x + 12, y: y + 565), withAttributes: [.font: NSFont.boldSystemFont(ofSize: 22), .foregroundColor: NSColor.black])
+                guard let frame = shot.1, frame.size.width > 0, frame.size.height > 0 else { continue }
+                let scale = min(936 / frame.size.width, 546 / frame.size.height)
+                frame.draw(in: NSRect(x: x + 12, y: y + 8, width: frame.size.width * scale, height: frame.size.height * scale))
+            }
+            return true
+        }
+    }
     @objc func copyGrid() {
         layoutPanes(nil)
         Task { @MainActor in
@@ -1394,19 +1474,7 @@ final class Hub: NSObject, NSApplicationDelegate {
                 shots.append((pane.syncLabel, image))
             }
             guard shots.contains(where: { $0.1 != nil }) else { notice("No pane images available", "Open a conversation or attach a desktop window and retry."); return }
-            let size = NSSize(width: 1920, height: 1200)
-            let image = NSImage(size: size, flipped: false) { rect in
-                NSColor.white.setFill(); rect.fill()
-                for (i, shot) in shots.enumerated() {
-                    let x = CGFloat(i % 2) * 960, y = CGFloat(1 - i / 2) * 600
-                    let label = shot.0 + (shot.1 == nil ? " · unavailable" : "")
-                    (label as NSString).draw(at: NSPoint(x: x + 12, y: y + 565), withAttributes: [.font: NSFont.boldSystemFont(ofSize: 22), .foregroundColor: NSColor.black])
-                    guard let frame = shot.1, frame.size.width > 0, frame.size.height > 0 else { continue }
-                    let scale = min(936 / frame.size.width, 546 / frame.size.height)
-                    frame.draw(in: NSRect(x: x + 12, y: y + 8, width: frame.size.width * scale, height: frame.size.height * scale))
-                }
-                return true
-            }
+            let image = gridPicture(shots)
             let preview = NSImageView(frame: NSRect(x: 0, y: 0, width: 480, height: 300))
             preview.imageScaling = .scaleProportionallyUpOrDown
             preview.image = image
