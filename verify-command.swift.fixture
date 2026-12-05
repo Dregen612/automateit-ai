@@ -256,6 +256,14 @@ extension Hub {
         stageAnswerPin(savedPins.first { $0.quote == full }!)
         precondition(commandCard != nil && briefOnly.state == .off && recipientsBeforePin == agentChecks.map { $0.state })
         precondition(taskEditor.string == "Plan the next release.\n\nFrom Ivy conversation\n" + full)
+        let plainID = UUID()
+        let marker = "[Relay " + plainID.uuidString + "]"
+        let html = "<div class='Message'><div class='text-content'><span>" + marker + "</span><br>Doing well!<span class='time'>10:30</span></div></div>"
+        try await ivy.browser.callAsyncJavaScript("document.body.insertAdjacentHTML('beforeend', html)", arguments: ["html":html], in: nil, contentWorld: .page)
+        let candidates = try await ivy.ivyReplies(expected: ivyURL.absoluteString, id: plainID)
+        let plainAnswer = candidates.compactMap { IvyAnswer.parse($0, id: plainID) }.last
+        precondition(plainAnswer?.reply == "Doing well!" && plainAnswer?.steps.isEmpty == true)
+        precondition(IvyAnswer.parse(marker + " hello", id: UUID()) == nil)
         let fake = UUID()
         precondition(IvyAnswer.parse("{\"reply\":\"hi\",\"steps\":[],\"relay\":\"wrong\"}", id:fake) == nil)
         liveIvy = true; ivyMic = true; dictationID = fake; transcript = "Keep this interrupted draft"

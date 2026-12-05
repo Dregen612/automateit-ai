@@ -797,9 +797,24 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         guard hasPinnedMissionURL(expected), service.url.host == "web.telegram.org" else { return [] }
         let script = #"""
         if(location.href !== expected) return [];
-        return [...document.querySelectorAll('.Message:not(.own) .text-content, .bubble:not(.is-out) .message')]
-          .filter(el => !el.closest('.reply,.reply-markup,.quoted-text,form,[contenteditable=true]'))
-          .map(el => (el.querySelector('pre') || el).innerText).filter(t => t.includes(id)).slice(-5);
+        const results = [];
+        for (const el of document.querySelectorAll('.Message:not(.own) .text-content, .bubble:not(.is-out) .message')) {
+            if (el.closest('.reply,.reply-markup,.quoted-text,form,[contenteditable=true]')) continue;
+            const body = el.cloneNode(true);
+            body.querySelectorAll('.reply,.reply-markup,.quoted-text,.time,.message-time,.MessageMeta,.sending-status').forEach(node => node.remove());
+            // Render the copy so innerText preserves Telegram's paragraph and line breaks.
+            const view = document.createElement('div');
+            view.style.cssText = 'position:fixed;left:-100000px;pointer-events:none;white-space:pre-wrap';
+            if (!(body.textContent || '').includes(id)) continue;
+            view.append(body);
+            document.body.append(view);
+            try {
+                const full = body.innerText.trim();
+                if (full.startsWith('[Relay ' + id + ']')) results.push(full);
+                else results.push((body.querySelector('pre') || body).innerText);
+            } finally { view.remove(); }
+        }
+        return results.slice(-5);
         """#
         return try await scriptResult(script, arguments: ["expected": expected, "id": id.uuidString]) as? [String] ?? []
     }
@@ -1039,7 +1054,16 @@ struct IvyAnswer: Decodable {
     let reply: String
     let steps: [IvyStep]
     static func parse(_ raw: String, id: UUID) -> IvyAnswer? {
-        guard raw.utf8.count <= 32000, let start = raw.firstIndex(of: "{"),
+        guard raw.utf8.count <= 32000 else { return nil }
+        let marker = "[Relay " + id.uuidString + "]"
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix(marker) {
+            let tail = text.dropFirst(marker.count)
+            let reply = tail.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard tail.first?.isWhitespace == true, !reply.isEmpty else { return nil }
+            return Self(relay: id.uuidString, reply: reply, steps: [])
+        }
+        guard let start = raw.firstIndex(of: "{"),
               let end = raw.lastIndex(of: "}"), start <= end,
               let answer = try? JSONDecoder().decode(Self.self, from: Data(raw[start...end].utf8)),
               answer.relay == id.uuidString, !answer.reply.isEmpty, answer.steps.count <= 12 else { return nil }
@@ -1678,7 +1702,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
         let id = UUID(), project = currentProject
         let tools = ivyTools.map { $0.0 }.joined(separator: ", ")
         let prompt = """
-        Relay voice request \(id.uuidString). You are the user's existing Hermes Ivy. Answer briefly for speech. For local actions propose steps for the user to review. Reply with a single JSON object {"relay":"\(id.uuidString)","reply":"your spoken reply","steps":[]}. Each optional step has kind "assign" or "read", target the exact agent name (Claude, CA$H, Titan, Ivy), and text with instructions. Or kind "tool", target one exact Relay tool: \(tools). Never claim a proposed step has run. Use your configured model for planning.
+        Relay voice request \(id.uuidString). You are the user's existing Hermes Ivy. Answer briefly for speech. For local actions propose steps for the user to review. For a conversational answer, begin with [Relay \(id.uuidString)] on its own line and then write your ordinary spoken reply. For a proposed action, reply with a single JSON object {"relay":"\(id.uuidString)","reply":"your spoken reply","steps":[]}. Each optional step has kind "assign" or "read", target the exact agent name (Claude, CA$H, Titan, Ivy), and text with instructions. Or kind "tool", target one exact Relay tool: \(tools). Never claim a proposed step has run. Use your configured model for planning.
         Request: \(words)
         """
         guard prompt.utf16.count <= 4000 else { endIvyLive(); ivyStatus.stringValue = "Shorten this turn to fit a Telegram message."; return }
