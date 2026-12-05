@@ -327,11 +327,18 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         picker.allowsMultipleSelection = parameters.allowsMultipleSelection
         picker.beginSheetModal(for: window) { completionHandler($0 == .OK ? picker.urls : nil) }
     }
+    private func scriptResult(_ script: String, arguments: [String: Any]) async throws -> Any {
+        try await withCheckedThrowingContinuation { continuation in
+            browser.callAsyncJavaScript(script, arguments: arguments, in: nil, in: .defaultClient) { result in
+                continuation.resume(with: result)
+            }
+        }
+    }
     func messages(using script: String) async throws -> [String] {
         guard !isDesktop, popups.isEmpty else { return [] }
         let pinned = UserDefaults.standard.url(forKey: startKey)?.absoluteString ?? ""
-        let result = try await browser.callAsyncJavaScript("return (" + script + ")(expectedHost, pinnedChat)",
-            arguments: ["expectedHost": service.url.host ?? "", "pinnedChat": pinned], in: nil, in: .defaultClient)
+        let result = try await scriptResult("return (" + script + ")(expectedHost, pinnedChat)",
+            arguments: ["expectedHost": service.url.host ?? "", "pinnedChat": pinned])
         return result as? [String] ?? []
     }
     var projectURL: URL {
@@ -397,8 +404,8 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         buttons[0].click();
         return "Send clicked; check the pane for its reply.";
         """#
-        let result = try await browser.callAsyncJavaScript(script, arguments: ["question": question, "expected": expected,
-            "host": service.url.host ?? "", "pinned": UserDefaults.standard.url(forKey: startKey)?.absoluteString ?? ""], in: nil, in: .defaultClient)
+        let result = try await scriptResult(script, arguments: ["question": question, "expected": expected,
+            "host": service.url.host ?? "", "pinned": UserDefaults.standard.url(forKey: startKey)?.absoluteString ?? ""])
         return result as? String ?? "Check this pane."
     }
     func focus() { if isDesktop { workInDesktop() } else { window?.makeFirstResponder(active) } }

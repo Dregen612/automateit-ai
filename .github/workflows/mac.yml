@@ -4,7 +4,11 @@ permissions:
   contents: read
 jobs:
   launch:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
@@ -12,13 +16,26 @@ jobs:
         run: |
           bash Install.command
           sleep 8
-          pgrep -x Relay
+          pid=$(pgrep -x Relay)
+          swift - "$pid" <<'SWIFT'
+          import Cocoa
+          let pid = Int(CommandLine.arguments.last!)!
+          let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+          let visible = list.contains { window in
+              guard window[kCGWindowOwnerPID as String] as? Int == pid,
+                    window[kCGWindowLayer as String] as? Int == 0,
+                    let bounds = window[kCGWindowBounds as String] as? [String: Double] else { return false }
+              return (bounds["Width"] ?? 0) >= 700 && (bounds["Height"] ?? 0) >= 400
+          }
+          guard visible else { fatalError("Relay did not show its main window") }
+          print("Verified visible Relay window.")
+          SWIFT
       - name: Package tested application
         run: |
           uname -m
           ditto -c -k --sequesterRsrc --keepParent "$HOME/Applications/Relay Workspace 10.app" Relay-Mac.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: relay-mac
+          name: relay-${{ matrix.os }}
           path: Relay-Mac.zip
           retention-days: 1
