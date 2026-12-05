@@ -721,7 +721,7 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         const value = () => (field.value ?? field.innerText ?? '').trim();
         const existingText = field.value ?? field.textContent ?? '';
         if (value() || (assignment && existingText.length)) return "Existing draft preserved; skipped.";
-        const composer = (telegram && field.closest('.MessageInput, .chat-input')) || field.closest('form') || field.parentElement?.parentElement || field;
+        const composer = (telegram && field.closest('.MessageInput, .middle-column-footer, .chat-input')) || field.closest('form') || field.parentElement?.parentElement || field;
         const hasAttachment = () => !!composer.querySelector('[data-testid*="attachment"], button[aria-label*="Remove file" i], button[aria-label*="Remove attachment" i], button[aria-label*="Remove image" i], img[src^="blob:"]');
         if ((live || assignment) && hasAttachment()) return "Existing attachment preserved; skipped.";
         if ((live || assignment) && document.querySelector('button[data-testid="stop-button"],button[aria-label="Stop generating" i],button[aria-label="Stop response" i]')) return "Chat is still answering; skipped.";
@@ -1556,6 +1556,24 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
         if ivyMic, let id = dictationID { finishVoice(id) }
         ivyStatus.stringValue = "Live conversation stopped."
     }
+    @objc private func chooseIvyModel() {
+        guard let url = ivyChat, ivyJob == nil, !sending else {
+            ivyStatus.stringValue = "Finish the current turn and open Ivy’s pinned private chat first."
+            return
+        }
+        endIvyLive()
+        let change = "/model anthropic:claude-opus-5-5 --session"
+        guard review("Use Opus 5.5 for this Hermes session?", text: change + "\n\nIvy’s Hermes provider must have model access. Check her reply in Telegram for confirmation.", confirm: "Send to Ivy") != nil, ivyChat == url else { return }
+        let id = UUID()
+        ivySession = id
+        ivyJob = Task { @MainActor in
+            defer { if ivySession == id { ivyJob = nil } }
+            do {
+                let receipt = try await panes[3].submit(change, expected: url, command: true)
+                if ivySession == id { ivyStatus.stringValue = receipt + " Check Hermes’s model response in the Ivy pane." }
+            } catch { if ivySession == id { ivyStatus.stringValue = "Unconfirmed · inspect Ivy’s chat." } }
+        }
+    }
     @objc private func toggleIvyLive() {
         if liveIvy { endIvyLive(); return }
         guard !sending, ivyChat != nil, ivyJob == nil, proposed.isEmpty, dictationID == nil, ivyRequest.stringValue.isEmpty else {
@@ -1610,7 +1628,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
             do {
                 let delivery = try await panes[3].submit(prompt, expected: url, command: true)
                 guard ivySession == id, currentProject == project, ivyChat == url else { return }
-                guard delivery.hasPrefix("Sent ·") || delivery.hasPrefix("Unconfirmed ·") else {
+                guard delivery.hasPrefix("Sent ·") || delivery.hasPrefix("Unconfirmed ·") || delivery.hasPrefix("Draft ready;") else {
                     endIvyLive(); ivyStatus.stringValue = delivery; return
                 }
                 ivyStatus.stringValue = delivery + " Waiting for Ivy…"
@@ -1735,7 +1753,8 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
             ivyAsk.bezelStyle = .rounded
             ivyAsk.keyEquivalent = "\r"
             content.addArrangedSubview(NSStackView(views: [ivyTalk, ivyAsk, planButton]))
-            content.addArrangedSubview(liveIvyButton)
+            let model = NSButton(title: "Use Opus 5.5…", target: self, action: #selector(chooseIvyModel))
+            content.addArrangedSubview(NSStackView(views: [liveIvyButton, model]))
             ivyStatus.font = .systemFont(ofSize: 12)
             content.addArrangedSubview(ivyStatus)
             ivyStatus.widthAnchor.constraint(equalTo: ivyRequest.widthAnchor).isActive = true
