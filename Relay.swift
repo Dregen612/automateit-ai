@@ -1803,6 +1803,12 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
         ivyHistory.scrollRangeToVisible(NSRange(location: ivyHistory.string.utf16.count, length: 0))
     }
     private let ivyStatus = NSTextField(wrappingLabelWithString: "")
+    private let ivyKeyboardSettings = NSButton()
+    @objc private func openIvyKeyboardSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
     private let ivyTalk = NSButton()
     private var ivyWindow: NSWindow?
     private let ivyAsk = NSButton()
@@ -1850,7 +1856,12 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
             let model = NSButton(title: "Use Opus 5.5…", target: self, action: #selector(chooseIvyModel))
             content.addArrangedSubview(NSStackView(views: [liveIvyButton, model]))
             ivyStatus.font = .systemFont(ofSize: 12)
+            ivyKeyboardSettings.title = "Open Keyboard Settings…"
+            ivyKeyboardSettings.target = self
+            ivyKeyboardSettings.action = #selector(openIvyKeyboardSettings)
+            ivyKeyboardSettings.isHidden = true
             content.addArrangedSubview(ivyStatus)
+            content.addArrangedSubview(ivyKeyboardSettings)
             ivyStatus.widthAnchor.constraint(equalTo: ivyRequest.widthAnchor).isActive = true
             let historyHeading = NSTextField(labelWithString: "Recent conversation")
             historyHeading.font = .systemFont(ofSize: 13, weight: .semibold)
@@ -1913,6 +1924,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
         }
         guard !finishingVoice else { return }
         if ivyMic { dictate(); return }
+        ivyKeyboardSettings.isHidden = true
         ivyMicTarget = ivyChat
         ivyMic = true
         ivyStatus.stringValue = "Opening microphone…"
@@ -1936,6 +1948,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
         window.subtitle = "Waiting for microphone permission…"
         if ivyMic { ivyStatus.stringValue = window.subtitle }
         Task { @MainActor in
+            guard dictationID == id else { return }
             let granted = await AVCaptureDevice.requestAccess(for: .audio)
             guard dictationID == id else { return }
             guard granted else { finishVoice(id, problem: "Allow Relay under System Settings → Privacy & Security → Microphone."); return }
@@ -1971,6 +1984,9 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
             speechTask = recognizer.recognitionTask(with: request) { @Sendable [weak self] result, error in
                 let text = result?.bestTranscription.formattedString
                 let final = result?.isFinal == true
+                let failure = error as NSError?
+                let dictationDisabled = failure?.domain == "kAFAssistantErrorDomain" && failure?.code == 201
+                    || failure?.localizedDescription.localizedCaseInsensitiveContains("Siri and Dictation are disabled") == true
                 let detail = error?.localizedDescription
                 DispatchQueue.main.async {
                     guard let self, self.dictationID == id else { return }
@@ -1981,7 +1997,12 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
                     }
                     if final || detail != nil {
                         let problem = self.finishingVoice && !self.transcript.isEmpty ? nil : detail
-                        self.finishVoice(id, problem: problem)
+                        if self.ivyMic && dictationDisabled {
+                            self.finishVoice(id, problem: "In System Settings → Keyboard, turn on Dictation. Then return here and click Talk to Ivy.")
+                            self.ivyKeyboardSettings.isHidden = false
+                        } else {
+                            self.finishVoice(id, problem: problem)
+                        }
                     } else if !self.transcript.isEmpty {
                         self.window.subtitle = "Listening · " + String(self.transcript.suffix(80))
                     }
