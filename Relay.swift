@@ -699,7 +699,7 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
             'grok.com': /^\/(?:c|chat)\/[\w-]+\/?$/,
             'web.telegram.org': /^\/(?:a|k)\/?$/
         };
-        if (assignment && (!routes[host]?.test(location.pathname) || location.href !== pinned ||
+        if (assignment && (location.port || location.username || location.password || !routes[host]?.test(location.pathname) || location.href !== pinned ||
             (host === 'web.telegram.org' && !/^#(?:-?\d+|@[\w]+)$/.test(location.hash)))) {
             return "Open the intended thread and pin it via •••.";
         }
@@ -717,7 +717,8 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         if (editors.length !== 1) return "Open the conversation and use the shared draft.";
         const field = editors[0];
         const value = () => (field.value ?? field.innerText ?? '').trim();
-        if (value()) return "Existing draft preserved; skipped.";
+        const existingText = field.value ?? field.textContent ?? '';
+        if (value() || (assignment && existingText.length)) return "Existing draft preserved; skipped.";
         const composer = field.closest('form') || field.parentElement?.parentElement || field;
         const hasAttachment = () => !!composer.querySelector('[data-testid*="attachment"], button[aria-label*="Remove file" i], button[aria-label*="Remove attachment" i], button[aria-label*="Remove image" i], img[src^="blob:"]');
         if ((live || assignment) && hasAttachment()) return "Existing attachment preserved; skipped.";
@@ -734,6 +735,8 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
             if (!attached) return "Image attachment unconfirmed; use Copy four-pane image to share manually.";
         }
         field.focus();
+        if (assignment && (!valid() || !field.isConnected || document.activeElement !== field || hasAttachment() ||
+            (field.value ?? field.textContent ?? '').length)) return "Composer changed. Inspect the thread.";
         if (!document.execCommand('insertText', false, question)) return "Paste the shared draft manually.";
         await new Promise(resolve => setTimeout(resolve, 220));
         if (!valid() || value() !== question.trim()) return "Review the draft in this pane.";
