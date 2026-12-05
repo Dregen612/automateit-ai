@@ -1552,12 +1552,13 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
         silenceTimer?.invalidate()
         speakingTurn = nil
         speaker.stopSpeaking(at: .immediate)
+        ivyTalk.title = "Talk to Ivy"
         if ivyMic, let id = dictationID { finishVoice(id) }
         ivyStatus.stringValue = "Live conversation stopped."
     }
     @objc private func toggleIvyLive() {
         if liveIvy { endIvyLive(); return }
-        guard ivyChat != nil, ivyJob == nil, proposed.isEmpty, dictationID == nil, ivyRequest.stringValue.isEmpty else {
+        guard !sending, ivyChat != nil, ivyJob == nil, proposed.isEmpty, dictationID == nil, ivyRequest.stringValue.isEmpty else {
             ivyStatus.stringValue = "Pin Ivy’s private web chat and finish the current draft or plan before going live."
             return
         }
@@ -1577,17 +1578,19 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
         DispatchQueue.main.async { [weak self] in
             guard let self, self.speakingTurn === utterance else { return }
             self.speakingTurn = nil
-            if self.liveIvy && self.ivyWindow?.isVisible == true && self.ivyChat == self.boundPanes.last && self.proposed.isEmpty {
+            self.ivyTalk.title = "Talk to Ivy"
+            if self.liveIvy && self.ivyWindow?.isVisible == true && self.ivyChat != nil && self.ivyChat == self.boundPanes.last && self.proposed.isEmpty {
                 self.toggleIvyMic()
             } else if self.liveIvy { self.endIvyLive() }
         }
     }
     @objc private func askIvy() {
         let words = ivyRequest.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard ivyJob == nil, !sending, !ivyMic, !words.isEmpty else { return }
+        guard !sending else { endIvyLive(); ivyStatus.stringValue = "Another assignment is in progress. Your words are saved here."; return }
+        guard ivyJob == nil, !ivyMic, !words.isEmpty else { return }
         guard let url = ivyChat else { endIvyLive(); ivyStatus.stringValue = "Open and pin Ivy’s private Telegram web chat first."; return }
         let id = UUID(), project = currentProject
-        let tools = workflowItems.map { $0.0 }.joined(separator: ", ")
+        let tools = ivyTools.map { $0.0 }.joined(separator: ", ")
         let prompt = """
         Relay voice request \(id.uuidString). You are the user's existing Hermes Ivy. Answer briefly for speech. For local actions propose steps for the user to review. Reply with a single JSON object {"relay":"\(id.uuidString)","reply":"your spoken reply","steps":[]}. Each optional step has kind "assign" or "read", target the exact agent name (Claude, CA$H, Titan, Ivy), and text with instructions. Or kind "tool", target one exact Relay tool: \(tools). Never claim a proposed step has run. Use your configured model for planning.
         Request: \(words)
@@ -1626,6 +1629,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
                         if liveWhenAsking {
                             let utterance = AVSpeechUtterance(string: answer.reply)
                             speakingTurn = utterance
+                            ivyTalk.title = "Interrupt Ivy"
                             speaker.speak(utterance)
                         }
                         return
@@ -1643,7 +1647,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
         let choices = proposed.map { $0.kind + " · " + $0.target + " · " + ($0.text ?? "") }
         guard let index = choose("Review Ivy’s next action", choices, button: "Review"), proposed.indices.contains(index) else { return }
         let step = proposed[index]
-        if step.kind == "tool", let tool = workflowItems.first(where: { $0.0 == step.target }) {
+        if step.kind == "tool", let tool = ivyTools.first(where: { $0.0 == step.target }) {
             guard review("Open Relay tool?", text: tool.0, confirm: "Open tool") != nil else { return }
             proposed.remove(at: index); planButton.isEnabled = !proposed.isEmpty
             let sender = NSMenuItem(title: tool.0, action: tool.1, keyEquivalent: "")
@@ -1757,7 +1761,11 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
         ivyAsk.isEnabled = true; ivyTalk.isEnabled = true
     }
     @objc private func toggleIvyMic() {
-        if speakingTurn != nil || ivyJob != nil {
+        if speakingTurn != nil {
+            speakingTurn = nil
+            speaker.stopSpeaking(at: .immediate)
+        }
+        if ivyJob != nil {
             ivyStatus.stringValue = "Wait for Ivy’s turn to finish or end the conversation."
             return
         }
@@ -1765,7 +1773,9 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
             ivyStatus.stringValue = "Finish shared-draft dictation first."
             return
         }
+        guard !finishingVoice else { return }
         ivyMic = true
+        ivyStatus.stringValue = "Opening microphone…"
         ivyTalk.title = "Stop listening"
         dictate()
     }
@@ -1834,6 +1844,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
                 engine.prepare()
                 try engine.start()
                 mic.title = "Stop mic"
+                if ivyMic { ivyStatus.stringValue = liveIvy ? "Listening · pause to send to Ivy" : "Listening · stop to review" }
                 window.subtitle = ivyMic ? "Listening for Ivy · click the orb again to stop" : "Listening · click Stop mic to add your words to the shared draft"
             } catch { finishVoice(id, problem: error.localizedDescription) }
         }
@@ -2655,6 +2666,11 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
         let items = workflowItems
         for (name, action) in items { menu.addItem(withTitle: name, action: action, keyEquivalent: "").target = self }
         menu.popUp(positioning: nil, at: .zero, in: workflowButton)
+    }
+    private var ivyTools: [(String, Selector)] {
+        workflowItems + [("Save checkpoint", #selector(saveCheckpoint)), ("Restore checkpoint", #selector(restoreCheckpoint)),
+            ("Project scratchpad", #selector(scratchpad)), ("Shared brief", #selector(editBrief)),
+            ("Catch up agents", #selector(catchUpAgents)), ("Project notes observer", #selector(toggleObserver))]
     }
     private var workflowItems: [(String, Selector)] { [
             ("Follow CA$H…", #selector(followCash)), ("Mission Board…", #selector(missionBoard)), ("Live context…", #selector(configureLive)), ("Copy four-pane image…", #selector(copyGrid)), ("Visual guide…", #selector(showGuide)), ("Prompt templates…", #selector(templates(_:))), ("Add Desktop Window…", #selector(pickDesktopPane)), ("Ask checked chats…", #selector(askAll)), ("Resume project", #selector(resumeProject)),
