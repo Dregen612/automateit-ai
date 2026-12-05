@@ -98,6 +98,7 @@ final class RelayWindowPicker: NSObject, SCContentSharingPickerObserver {
         configuration.allowedPickerModes = [.singleWindow]
         configuration.allowsChangingSelectedContent = false
         if let id = Bundle.main.bundleIdentifier { configuration.excludedBundleIDs = [id] }
+        picker.maximumStreamCount = 5 // Allow a replacement selection while four previews are live.
         picker.defaultConfiguration = configuration
         picker.add(self)
     }
@@ -1315,6 +1316,13 @@ final class Hub: NSObject, NSApplicationDelegate {
         if let data = Bundle.main.object(forInfoDictionaryKey: "RelayIconData") as? Data,
            let icon = NSImage(data: data) {
             NSApp.applicationIconImage = icon
+            if Bundle.main.url(forResource: "Relay", withExtension: "icns") == nil,
+               let helper = Bundle.main.url(forResource: "update", withExtension: "py") {
+                let repair = Process()
+                repair.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+                repair.arguments = [helper.path, "repair-icon", Bundle.main.bundlePath]
+                try? repair.run()
+            }
         }
         let menu = NSMenu()
         for title in ["Relay", "Edit"] {
