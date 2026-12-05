@@ -862,6 +862,7 @@ final class CommandLauncher: NSButton {
         let angle = (rotor.presentation()?.value(forKeyPath: "transform.rotation.z") as? NSNumber)?.doubleValue ?? 0
         rotor.removeAllAnimations()
         glow.removeAllAnimations()
+        if reduced { layer?.removeAnimation(forKey: "commandTap") }
         let rest = reduced ? 0 : angle
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -898,6 +899,15 @@ final class CommandLauncher: NSButton {
             rotor.add(coast, forKey: "settle")
         }
         needsDisplay = true
+    }
+    func acknowledgeToggle() {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        let touch = CAKeyframeAnimation(keyPath: "transform.scale")
+        touch.values = [1.0, 0.92, 1.025, 1.0]
+        touch.keyTimes = [0, 0.24, 0.76, 1]
+        touch.duration = 0.38
+        touch.calculationMode = .cubic
+        layer?.add(touch, forKey: "commandTap")
     }
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -2114,6 +2124,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate {
             background.centerYAnchor.constraint(equalTo: root.centerYAnchor, constant: -16),
             background.widthAnchor.constraint(equalToConstant: 530)])
         placeCommandLauncher(card: background)
+        commandLauncher.acknowledgeToggle()
         commandLauncher.title = "Hide card"
         let stack = NSStackView()
         stack.orientation = .vertical
@@ -2236,6 +2247,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let card = commandCard else { return }
         window.makeFirstResponder(commandLauncher)
         placeCommandLauncher(card: nil)
+        commandLauncher.acknowledgeToggle()
         card.removeFromSuperview()
         commandCard = nil
         commandLauncher.title = "Command"
