@@ -171,6 +171,29 @@ extension Hub {
         precondition(afterEdit == 1 && commandStatus.stringValue.hasPrefix("Brief changed"))
         catchUpAgents()
         precondition(agentChecks[1].state == .on && sharingRevision?.number == 2 && taskEditor.string == "desktop")
+        let titan = panes[2]
+        let titanURL = "https://grok.com/c/example"
+        titan.browser.loadSimulatedRequest(URLRequest(url: URL(string:titanURL)!), responseHTML: """
+            <main></main><form><textarea placeholder="Ask"></textarea><button type="button" aria-label="Send" onclick="record()">Send</button></form>
+            <script>window.count=0;function record(){count++;let d=document.createElement('div');d.dataset.testid='user-message';d.innerText=document.querySelector('textarea').value;document.querySelector('main').append(d);document.querySelector('textarea').value=''}</script>
+            """)
+        try await Task.sleep(nanoseconds:500_000_000)
+        UserDefaults.standard.set(URL(string:titanURL)!, forKey:"start.grok.com")
+        _ = try await cash.browser.evaluateJavaScript("document.querySelector('main').innerHTML='<div data-message-author-role=user data-message-id=baseline>old message</div>'")
+        let followID = UUID()
+        liveID = followID; followingCash = true; liveSources = [1:address]; liveRecipients = [2:titanURL]
+        titan.setLiveToken(followID.uuidString)
+        await forwardCash(followID)
+        precondition(cashCursor == "baseline")
+        _ = try await cash.browser.evaluateJavaScript("document.querySelector('main').insertAdjacentHTML('beforeend','<div data-message-author-role=assistant data-message-id=answer>private reply</div><div data-message-author-role=user data-message-id=voice>Words from my transcript.</div>')")
+        await forwardCash(followID)
+        await forwardCash(followID)
+        let forwarded = try await titan.browser.evaluateJavaScript("document.querySelector('main').innerText") as! String
+        let copies = try await titan.browser.evaluateJavaScript("count") as! Int
+        precondition(copies == 1 && forwarded.contains("Words from my transcript.") && !forwarded.contains("old message") && !forwarded.contains("private reply"))
+        precondition(liveReport.contains("Sent ·"))
+        stopLiveContext()
+
 
 
     }

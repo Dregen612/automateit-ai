@@ -778,6 +778,17 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
             "host": service.url.host ?? "", "pinned": UserDefaults.standard.url(forKey: startKey)?.absoluteString ?? ""])
         return result as? String ?? "Check this pane."
     }
+    func cashTurns(_ expected: String) async throws -> [[String: String]] {
+        guard hasPinnedMissionURL(expected), service.url.host == "chatgpt.com" else { return [] }
+        let script = #"""
+        if(location.href !== expected || !/^\/(?:g\/[^/]+\/)?c\/[\w-]+\/?$/.test(location.pathname)) return [];
+        return [...document.querySelectorAll('[data-message-author-role="user"][data-message-id]')].map(node => {
+            const body = node.querySelector('.whitespace-pre-wrap') || node;
+            return {id: node.dataset.messageId, text: body.innerText};
+        });
+        """#
+        return try await scriptResult(script, arguments: ["expected": expected]) as? [[String: String]] ?? []
+    }
     func hasPinnedMissionURL(_ dest: String) -> Bool {
         !isDesktop && popups.isEmpty && browser.url?.absoluteString == dest &&
         browser.url?.scheme == "https" && browser.url?.host == service.url.host &&
@@ -1491,7 +1502,94 @@ final class Hub: NSObject, NSApplicationDelegate {
     private var liveReport = "No updates posted in this session."
     private var liveScript = ""
 
+    private var followingCash = false
+    private var cashCursor: String?
+    @objc private func followCash() {
+        if liveID != nil { configureLive(); return }
+        let source = panes[1]
+        guard source.hasPinnedMissionURL(source.syncIdentity) else {
+            notice("Open CA$H’s project chat", "In the ChatGPT web pane, open the conversation and choose ••• → Pin current chat as start page.")
+            return
+        }
+        let panel = NSAlert()
+        panel.messageText = "Follow CA$H’s new messages"
+        panel.informativeText = "Relay checks every five seconds for new user messages in this pinned chat, including voice turns once their text appears. The selected pinned web chats receive the displayed message text. Earlier messages, replies, and microphone audio are excluded."
+        let rows = NSStackView()
+        rows.orientation = .vertical
+        rows.alignment = .leading
+        var destinations: [(Int, NSButton)] = []
+        for i in panes.indices where i != 1 {
+            let enabled = panes[i].hasPinnedMissionURL(panes[i].syncIdentity)
+            let suffix = enabled ? "" : (panes[i].isDesktop ? " · desktop, manual only" : " · pin its web chat first")
+            let check = NSButton(checkboxWithTitle: panes[i].service.name + suffix, target: nil, action: nil)
+            check.isEnabled = enabled
+            check.state = enabled && i != 3 ? .on : .off
+            rows.addArrangedSubview(check)
+            destinations.append((i, check))
+        }
+        rows.frame = NSRect(x: 0, y: 0, width: 380, height: 78)
+        panel.accessoryView = rows
+        panel.addButton(withTitle: "Start following")
+        panel.addButton(withTitle: "Cancel")
+        guard panel.runModal() == .alertFirstButtonReturn else { return }
+        let chosen = destinations.filter { $0.1.state == .on }.map { $0.0 }
+        guard !chosen.isEmpty else { notice("Choose at least one pinned web chat", "Open Tools → Follow CA$H to select recipients."); return }
+        followingCash = true
+        cashCursor = nil
+        let id = UUID()
+        liveID = id
+        liveSources = [1: source.syncIdentity]
+        liveRecipients = Dictionary(uniqueKeysWithValues: chosen.map { ($0, panes[$0].syncIdentity) })
+        for i in chosen { panes[i].setLiveToken(id.uuidString) }
+        liveButton.title = "● Sharing"
+        liveReport = "Finding the last displayed CA$H message."
+        liveTimer = Timer.scheduledTimer(timeInterval: 5, target: self, selector: #selector(liveTick), userInfo: nil, repeats: true)
+        liveTick()
+    }
+    @MainActor private func forwardCash(_ id: UUID) async {
+        guard let expected = liveSources[1], panes[1].hasPinnedMissionURL(expected),
+              liveRecipients.allSatisfy({ panes[$0.key].hasPinnedMissionURL($0.value) }) else { pauseForChatChange(); return }
+        do {
+            let turns = try await panes[1].cashTurns(expected)
+            guard liveID == id, panes[1].hasPinnedMissionURL(expected) else { return }
+            guard let last = turns.last, let lastID = last["id"] else {
+                liveReport = "Waiting for a readable user message to establish a starting point."
+                return
+            }
+            guard let cursor = cashCursor else {
+                cashCursor = lastID
+                liveReport = "Ready. Following new CA$H messages from this point."
+                window.subtitle = liveReport
+                return
+            }
+            guard cursor != lastID else { return }
+            guard let prior = turns.lastIndex(where: { $0["id"] == cursor }) else {
+                stopLiveContext()
+                window.subtitle = "Follow paused because the conversation history changed. Restart from the visible turn."
+                return
+            }
+            let fresh = turns.suffix(from: turns.index(after: prior))
+            let texts = fresh.compactMap { $0["text"] }
+            guard texts.count == fresh.count, texts.allSatisfy({ !$0.isEmpty }) else { return }
+            let message = "[Relay · CA$H user transcript]\n\n" + texts.joined(separator: "\n\n") + "\n\n[End transcript]"
+            cashCursor = lastID
+            var receipts: [String] = []
+            for (i, dest) in liveRecipients.sorted(by: { $0.key < $1.key }) {
+                guard liveID == id else { return }
+                guard panes[1].hasPinnedMissionURL(expected), panes[i].hasPinnedMissionURL(dest) else { pauseForChatChange(); return }
+                let result: String
+                do { result = try await panes[i].submit(message, expected: dest, token: id.uuidString, command: true) }
+                catch { result = "Unconfirmed · inspect the conversation." }
+                receipts.append(panes[i].service.name + " · " + result)
+            }
+            guard liveID == id else { return }
+            liveReport = receipts.joined(separator: "\n")
+            window.subtitle = "CA$H transcript · click ● Sharing for delivery results"
+        } catch { if liveID == id { liveReport = "CA$H transcript unavailable in this view." } }
+    }
+
     @objc func stopLiveContext() {
+        followingCash = false; cashCursor = nil
         liveID = nil
         for i in liveRecipients.keys { panes[i].setLiveToken("") }
         liveTimer?.invalidate()
@@ -1566,6 +1664,7 @@ final class Hub: NSObject, NSApplicationDelegate {
         guard let id = liveID, liveTask == nil, !sending else { return }
         liveTask = Task { @MainActor in
             defer { if liveID == id { liveTask = nil } }
+            if followingCash { await forwardCash(id); return }
             let now = Date()
             for (i, identity) in liveSources.sorted(by: { $0.key < $1.key }) {
                 guard liveID == id else { return }
@@ -2119,7 +2218,7 @@ final class Hub: NSObject, NSApplicationDelegate {
     @objc func workflowMenu() {
         let menu = NSMenu()
         let items: [(String, Selector)] = [
-            ("Mission Board…", #selector(missionBoard)), ("Live context…", #selector(configureLive)), ("Copy four-pane image…", #selector(copyGrid)), ("Visual guide…", #selector(showGuide)), ("Prompt templates…", #selector(templates(_:))), ("Add Desktop Window…", #selector(pickDesktopPane)), ("Ask checked chats…", #selector(askAll)), ("Resume project", #selector(resumeProject)),
+            ("Follow CA$H…", #selector(followCash)), ("Mission Board…", #selector(missionBoard)), ("Live context…", #selector(configureLive)), ("Copy four-pane image…", #selector(copyGrid)), ("Visual guide…", #selector(showGuide)), ("Prompt templates…", #selector(templates(_:))), ("Add Desktop Window…", #selector(pickDesktopPane)), ("Ask checked chats…", #selector(askAll)), ("Resume project", #selector(resumeProject)),
             ("Answer board…", #selector(answerBoard)), ("Action inbox…", #selector(inbox)), ("Preview Ivy briefing…", #selector(briefIvy)),
             ("Search all project notes…", #selector(searchNotes)), ("Ask about this workspace…", #selector(askNotes))]
         for (name, action) in items {
