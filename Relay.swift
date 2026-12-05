@@ -1598,7 +1598,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
         openIvyVoicePanel()
         if liveIvy { endIvyLive(); return }
         guard ivyChat != nil else {
-            ivyStatus.stringValue = ivyConnectionHint
+            ivyStatus.stringValue = "Click Talk to Ivy to dictate a draft. " + ivyConnectionHint
             return
         }
         if ivyJob == nil && proposed.isEmpty && ivyRequest.stringValue.isEmpty { toggleIvyLive() }
@@ -1668,7 +1668,8 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
         let words = ivyRequest.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !sending else { endIvyLive(); ivyStatus.stringValue = "Another assignment is in progress. Your words are saved here."; return }
         guard ivyJob == nil, !ivyMic, !words.isEmpty else { return }
-        guard let url = ivyChat else { endIvyLive(); ivyStatus.stringValue = ivyConnectionHint; return }
+        if ivyChat == nil { connectIvyChat() }
+        guard let url = ivyChat else { return }
         let id = UUID(), project = currentProject
         let tools = ivyTools.map { $0.0 }.joined(separator: ", ")
         let prompt = """
@@ -1911,8 +1912,8 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
             return
         }
         guard !finishingVoice else { return }
-        guard let target = ivyChat else { endIvyLive(); ivyStatus.stringValue = ivyConnectionHint; return }
-        ivyMicTarget = target
+        if ivyMic { dictate(); return }
+        ivyMicTarget = ivyChat
         ivyMic = true
         ivyStatus.stringValue = "Opening microphone…"
         ivyTalk.title = "Stop listening"
@@ -1933,18 +1934,25 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
         dictationID = id
         mic.title = "Cancel mic"
         window.subtitle = "Waiting for microphone permission…"
+        if ivyMic { ivyStatus.stringValue = window.subtitle }
         Task { @MainActor in
             let granted = await AVCaptureDevice.requestAccess(for: .audio)
             guard dictationID == id else { return }
             guard granted else { finishVoice(id, problem: "Allow Relay under System Settings → Privacy & Security → Microphone."); return }
+            if ivyMic { ivyStatus.stringValue = "Waiting for Speech Recognition permission…" }
             let permission: SFSpeechRecognizerAuthorizationStatus = await withCheckedContinuation { continuation in
                 SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
             }
             guard dictationID == id else { return }
-            guard permission == .authorized else { finishVoice(id, problem: "Allow Relay under Privacy & Security → Speech Recognition, or use Mac Dictation in the shared draft."); return }
+            guard permission == .authorized else {
+                finishVoice(id, problem: "Allow Relay in System Settings → Privacy & Security → Speech Recognition.")
+                return
+            }
             guard let recognizer = SFSpeechRecognizer(locale: .current), recognizer.isAvailable,
                   recognizer.supportsOnDeviceRecognition else {
-                finishVoice(id, problem: "On-device recognition is unavailable for this language. Click the shared draft and use your Mac’s Dictation shortcut (System Settings → Keyboard → Dictation).")
+                let field = ivyMic ? "Ivy’s request field" : "the shared draft"
+                if ivyMic { ivyWindow?.makeFirstResponder(ivyRequest) }
+                finishVoice(id, problem: "On-device recognition is unavailable for this language. Use your Mac Dictation shortcut in " + field + ".")
                 return
             }
             let engine = AVAudioEngine()
@@ -2021,7 +2029,9 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
             if liveIvy && !sameChat { endIvyLive(); ivyStatus.stringValue = "Ivy’s pinned chat changed. Your words are saved here."; return }
             if liveIvy && problem == nil && !words.isEmpty { askIvy(); return }
             if liveIvy { endIvyLive() }
-            ivyStatus.stringValue = problem ?? "Review your words, then choose Ask Ivy."
+            if let problem { ivyStatus.stringValue = problem }
+            else if words.isEmpty { ivyStatus.stringValue = "No words detected. Check System Settings → Sound → Input, then click Talk to Ivy again." }
+            else { ivyStatus.stringValue = ivyChat == nil ? "Your words are ready. " + ivyConnectionHint : "Review your words, then choose Ask Ivy." }
             window.subtitle = ivyStatus.stringValue
             return
         }

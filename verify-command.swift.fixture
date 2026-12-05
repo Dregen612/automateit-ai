@@ -222,6 +222,12 @@ extension Hub {
         UserDefaults.standard.removeObject(forKey:"start.web.telegram.org")
         toggleIvyLive()
         precondition(ivyChat == nil && !liveIvy && ivyStatus.stringValue.contains("Connect this chat"))
+        toggleIvyMic()
+        precondition(ivyMic && dictationID != nil && ivyMicTarget == nil && !liveIvy)
+        transcript = "Voice before connection"
+        finishVoice(dictationID!)
+        precondition(ivyRequest.stringValue == "Voice before connection" && ivyJob == nil && !ivyMic)
+        ivyRequest.stringValue = ""
         precondition(!ivy.connectPrivateChat(URL(string:"https://web.telegram.org/a/#124")!))
         precondition(ivy.connectPrivateChat(ivyURL) && ivyChat == ivyURL.absoluteString)
         openIvyVoicePanel()
