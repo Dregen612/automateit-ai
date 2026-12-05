@@ -192,7 +192,11 @@ extension Hub {
         let copies = try await titan.browser.evaluateJavaScript("count") as! Int
         precondition(copies == 1 && forwarded.contains("Words from my transcript.") && !forwarded.contains("old message") && !forwarded.contains("private reply"))
         precondition(liveReport.contains("Sent ·"))
+        menuNeedsUpdate(pulseMenu)
+        precondition(pulseMenu.items.contains { $0.title == "Following CA$H" })
         stopLiveContext()
+        menuNeedsUpdate(pulseMenu)
+        precondition(pulseMenu.items.contains { $0.title == "Sharing off" })
 
 
 

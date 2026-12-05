@@ -1,4 +1,5 @@
 import Cocoa
+import ServiceManagement
 import UniformTypeIdentifiers
 import WebKit
 import Vision
@@ -946,7 +947,64 @@ struct MissionStore {
     private func marker(_ id: UUID) -> URL { directory.appendingPathComponent(id.uuidString + ".done") }
 }
 
-final class Hub: NSObject, NSApplicationDelegate {
+final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private var pulseItem: NSStatusItem?
+    private let pulseMenu = NSMenu()
+    private func installPulse() {
+        guard pulseItem == nil else { return }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.button?.image = NSImage(systemSymbolName: "waveform.path.ecg", accessibilityDescription: "Relay Pulse")
+        item.button?.toolTip = "Relay Pulse · project and sharing status"
+        item.button?.setAccessibilityLabel("Relay Pulse")
+        pulseMenu.delegate = self
+        item.menu = pulseMenu
+        pulseItem = item
+    }
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === pulseMenu else { return }
+        menu.removeAllItems()
+        func row(_ title: String, action: Selector? = nil) -> NSMenuItem {
+            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+            item.target = self
+            return item
+        }
+        _ = row("Relay Pulse · " + projectLabel)
+        _ = row(liveID == nil ? "Sharing off" : (followingCash ? "Following CA$H" : "Live context on"))
+        if liveID != nil {
+            for line in liveReport.components(separatedBy: "\n") { _ = row(line) }
+            _ = row("Stop sharing", action: #selector(stopLiveContext))
+        }
+        do {
+            let open = try missions.cards(project: currentProject).filter { !missions.isComplete($0.id) }
+            let needsReview = open.filter { $0.receipt.hasPrefix("Blocked") || $0.receipt.hasPrefix("Unconfirmed") }
+            _ = row("\(open.count) open assignments · \(needsReview.count) to inspect")
+        } catch { _ = row("Mission status unavailable") }
+        menu.addItem(.separator())
+        _ = row("Open workspace", action: #selector(openFromPulse))
+        _ = row("Mission Board…", action: #selector(boardFromPulse))
+        let login = row("Open Relay at login", action: #selector(toggleLogin))
+        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+    }
+    @objc private func openFromPulse() {
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+    @objc private func boardFromPulse() { openFromPulse(); missionBoard() }
+    @objc private func toggleLogin() {
+        Task { @MainActor in
+            do {
+                let service = SMAppService.mainApp
+                switch service.status {
+                case .enabled: try await service.unregister()
+                case .requiresApproval: SMAppService.openSystemSettingsLoginItems()
+                default:
+                    try service.register()
+                    if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+                }
+            } catch { NSApp.presentError(error) }
+        }
+    }
+
     let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 780),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
@@ -2591,6 +2649,7 @@ final class Hub: NSObject, NSApplicationDelegate {
         try? FileManager.default.removeItem(at: stage)
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
+        installPulse()
         if let data = Bundle.main.object(forInfoDictionaryKey: "RelayIconData") as? Data,
            let icon = NSImage(data: data) {
             NSApp.applicationIconImage = icon
