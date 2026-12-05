@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
-dest="$HOME/Applications/Relay Workspace Mission Review.app"
+dest="$HOME/Applications/Relay Workspace 18.app"
 if [[ -e "$dest" ]]; then
   if [[ -x "$dest/Contents/MacOS/Relay" ]] &&
      [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$dest/Contents/Info.plist")" == "local.relay.embeddedworkspace" ]] &&
@@ -25,7 +25,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp Capture.js update.py "$app/Contents/Resources/"
 cp Info.plist "$app/Contents/"
 /usr/bin/python3 -c 'import plistlib,sys; from pathlib import Path; c=Path(sys.argv[1]); (c/"Resources/Relay.icns").write_bytes(plistlib.loads((c/"Info.plist").read_bytes())["RelayIconData"])' "$app/Contents"
-echo "Building Relay Workspace 17. The app will open when it is ready."
+echo "Building Relay Workspace 18. The app will open when it is ready."
 MACOSX_DEPLOYMENT_TARGET=13.0 xcrun swiftc -swift-version 5 -O Relay.swift -o "$app/Contents/MacOS/Relay"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
