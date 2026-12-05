@@ -27,9 +27,53 @@ struct Checkpoint: Codable {
     var saved: Date
 }
 
+struct PromptTemplate: Codable {
+    let id: UUID
+    var title: String
+    var body: String
+
+    static let starters = [
+        PromptTemplate(id: UUID(), title: "Compare two options", body: "Compare {{option A}} and {{option B}} for {{goal}}. Explain the main trade-off and the cheapest useful test."),
+        PromptTemplate(id: UUID(), title: "Plan a first step", body: "My goal is {{goal}}. I have {{time available}}. Give me one achievable first step and a clear way to tell when it is done."),
+        PromptTemplate(id: UUID(), title: "Challenge an assumption", body: "What would have to be true for this idea to work: {{idea}}? Identify the riskiest assumption and one way to test it.")
+    ]
+    private static let token = try! NSRegularExpression(pattern: #"\{\{([^{}\r\n]+)\}\}"#)
+    private var matches: [NSTextCheckingResult] {
+        Self.token.matches(in: body, range: NSRange(body.startIndex..., in: body))
+    }
+    var fields: [String] {
+        var names: [String] = []
+        for match in matches {
+            let name = (body as NSString).substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespaces)
+            if !name.isEmpty && !names.contains(name) { names.append(name) }
+        }
+        return names
+    }
+    func filled(with values: [String: String]) -> String {
+        let output = NSMutableString(string: body)
+        for match in matches.reversed() {
+            let name = (body as NSString).substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespaces)
+            if let value = values[name] { output.replaceCharacters(in: match.range, with: value) }
+        }
+        return output as String
+    }
+}
+
 struct ProjectLibrary: Codable {
     var pins: [AnswerPin] = []
     var checkpoints: [Checkpoint] = []
+
+    var templates: [PromptTemplate] = []
+    var scratchpads: [String: String] = [:]
+
+    init() {}
+    init(from decoder: Decoder) throws {
+        let data = try decoder.container(keyedBy: CodingKeys.self)
+        pins = try data.decode([AnswerPin].self, forKey: .pins)
+        checkpoints = try data.decode([Checkpoint].self, forKey: .checkpoints)
+        templates = try data.decodeIfPresent([PromptTemplate].self, forKey: .templates) ?? []
+        scratchpads = try data.decodeIfPresent([String: String].self, forKey: .scratchpads) ?? [:]
+    }
 
     static func load(from url: URL) throws -> Self {
         guard FileManager.default.fileExists(atPath: url.path) else { return Self() }
@@ -730,8 +774,77 @@ final class Hub: NSObject, NSApplicationDelegate {
         } catch { NSApp.presentError(error) }
     }
     var currentProject: String?
+    @objc func scratchpad() {
+        let key = currentProject.map { "project/" + $0 } ?? "unfiled"
+        do {
+            let original = try ProjectLibrary.load(from: libraryURL).scratchpads[key] ?? ""
+            guard let edited = review("Scratchpad · " + projectLabel, text: original, confirm: "Save on this Mac", editable: true),
+                  edited != original else { return }
+            var library = try ProjectLibrary.load(from: libraryURL)
+            if (library.scratchpads[key] ?? "") != original {
+                notice("Scratchpad changed in another window", "Your edited text has been copied so you can merge it with the newer note.")
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(edited, forType: .string)
+                return
+            }
+            library.scratchpads[key] = edited.isEmpty ? nil : edited
+            try library.save(to: libraryURL)
+            window.subtitle = "Scratchpad saved · " + projectLabel
+        } catch { NSApp.presentError(error) }
+    }
+    @objc func templates(_ sender: NSMenuItem) {
+        do {
+            let library = try ProjectLibrary.load(from: libraryURL)
+            let all = PromptTemplate.starters + library.templates
+            let labels = ["Create a template…"] + all.map { $0.title }
+            guard let selection = choose("Prompt templates", labels, button: "Continue") else { return }
+            if selection == 0 { try editTemplate(nil); return }
+            let template = all[selection - 1]
+            if library.templates.contains(where: { $0.id == template.id }) {
+                guard let action = choose(template.title, ["Use template", "Edit template", "Delete template"], button: "Continue") else { return }
+                if action == 1 { try editTemplate(template); return }
+                if action == 2 {
+                    let alert = NSAlert()
+                    alert.messageText = "Delete “" + template.title + "”?"
+                    alert.addButton(withTitle: "Cancel")
+                    alert.addButton(withTitle: "Delete")
+                    guard alert.runModal() == .alertSecondButtonReturn else { return }
+                    var latest = try ProjectLibrary.load(from: libraryURL)
+                    latest.templates.removeAll { $0.id == template.id }
+                    try latest.save(to: libraryURL)
+                    return
+                }
+            }
+            var values: [String: String] = [:]
+            for field in template.fields {
+                guard let value = enter(field, button: "Continue") else { return }
+                values[field] = value
+            }
+            let hasDraft = !draft.stringValue.isEmpty
+            let confirm = hasDraft ? "Replace shared draft" : "Use in shared draft"
+            guard let message = review(template.title, text: template.filled(with: values), confirm: confirm, editable: true),
+                  !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            resetQueue()
+            draft.stringValue = message
+            window.makeFirstResponder(draft)
+            window.subtitle = "Draft ready · " + template.title
+        } catch { NSApp.presentError(error) }
+    }
+    func editTemplate(_ existing: PromptTemplate?) throws {
+        guard let name = enter("Template name", value: existing?.title ?? ""),
+              let text = review("Write your prompt. Use {{field}} for a fill-in.", text: existing?.body ?? draft.stringValue,
+                                confirm: "Save template", editable: true),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        var library = try ProjectLibrary.load(from: libraryURL)
+        let item = PromptTemplate(id: existing?.id ?? UUID(), title: name, body: text)
+        if let i = library.templates.firstIndex(where: { $0.id == item.id }) { library.templates[i] = item }
+        else { library.templates.append(item) }
+        try library.save(to: libraryURL)
+        window.subtitle = "Template saved · " + name
+    }
     @objc func projectMenu() {
         let menu = NSMenu()
+        menu.addItem(withTitle: "Project scratchpad…", action: #selector(scratchpad), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Save as new project…", action: #selector(newProject), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Save checkpoint…", action: #selector(saveCheckpoint), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Restore checkpoint…", action: #selector(restoreCheckpoint), keyEquivalent: "").target = self
@@ -1067,7 +1180,7 @@ final class Hub: NSObject, NSApplicationDelegate {
     @objc func workflowMenu() {
         let menu = NSMenu()
         let items: [(String, Selector)] = [
-            ("Visual guide…", #selector(showGuide)), ("Add Desktop Window…", #selector(pickDesktopPane)), ("Ask checked chats…", #selector(askAll)), ("Resume project", #selector(resumeProject)),
+            ("Visual guide…", #selector(showGuide)), ("Prompt templates…", #selector(templates(_:))), ("Add Desktop Window…", #selector(pickDesktopPane)), ("Ask checked chats…", #selector(askAll)), ("Resume project", #selector(resumeProject)),
             ("Answer board…", #selector(answerBoard)), ("Action inbox…", #selector(inbox)), ("Preview Ivy briefing…", #selector(briefIvy)),
             ("Search all project notes…", #selector(searchNotes)), ("Ask about this workspace…", #selector(askNotes))]
         for (name, action) in items {
