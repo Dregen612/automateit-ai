@@ -684,6 +684,7 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
     func setLiveToken(_ token: String) {
         browser.callAsyncJavaScript("globalThis.relayLiveToken = token", arguments: ["token": token], in: nil, in: .defaultClient) { _ in }
     }
+    var onSubmitActivity: ((Bool) -> Void)?
     func submit(_ question: String, expected: String, image: String? = nil, token: String = "", command: Bool = false) async throws -> String {
         guard !isDesktop else { return "Use Copy draft & focus to paste in the desktop app." }
         guard popups.isEmpty else { return "Close the sign-in pop-up first." }
@@ -775,6 +776,8 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         buttons[0].click();
         return attached ? "Send clicked with grid attachment; check the pane." : "Send clicked; check the pane for its reply.";
         """#
+        onSubmitActivity?(true)
+        defer { onSubmitActivity?(false) }
         let result = try await scriptResult(script, arguments: ["question": question, "expected": expected, "imageData": image ?? "", "token": token, "command": command,
             "host": service.url.host ?? "", "pinned": UserDefaults.standard.url(forKey: startKey)?.absoluteString ?? ""])
         return result as? String ?? "Check this pane."
@@ -800,10 +803,11 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
 
 /// The launcher is a sibling of the grid. Its appearance never participates in pane layout.
 final class CommandLauncher: NSButton {
-    private let orbit = CAShapeLayer()
+    private let rotor = CALayer()
+    private let glow = CAShapeLayer()
     private var tracking: NSTrackingArea?
     private var hovered = false
-    var routing = false { didSet { updateMotion() } }
+    var routing = false { didSet { if oldValue != routing { updateMotion() } } }
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
@@ -811,39 +815,87 @@ final class CommandLauncher: NSButton {
         setButtonType(.momentaryPushIn)
         setAccessibilityRole(.button)
         setAccessibilityLabel("Command card")
-        focusRingType = .exterior
         setAccessibilityHelp("Command K opens or hides the task card.")
-        orbit.bounds = CGRect(x: 0, y: 0, width: 26, height: 26)
-        orbit.path = CGPath(ellipseIn: orbit.bounds.insetBy(dx: 2, dy: 2), transform: nil)
-        orbit.strokeColor = NSColor.systemMint.cgColor
-        orbit.fillColor = nil
-        orbit.strokeStart = 0.03
-        orbit.strokeEnd = 0.25
-        orbit.lineCap = .round
-        orbit.lineWidth = 1.5
-        orbit.isHidden = true
-        layer?.addSublayer(orbit)
+        focusRingType = .exterior
+
+        // Four tapered currents fold around a shared center. All paths are in points.
+        rotor.bounds = CGRect(x: 0, y: 0, width: 48, height: 48)
+        let ribbon = CGMutablePath()
+        ribbon.move(to: CGPoint(x: 23, y: 7))
+        ribbon.addCurve(to: CGPoint(x: 40, y: 21), control1: CGPoint(x: 33, y: 5), control2: CGPoint(x: 40, y: 12))
+        ribbon.addCurve(to: CGPoint(x: 28, y: 20), control1: CGPoint(x: 38, y: 16), control2: CGPoint(x: 33, y: 14))
+        ribbon.addCurve(to: CGPoint(x: 23, y: 7), control1: CGPoint(x: 32, y: 13), control2: CGPoint(x: 28, y: 9))
+        ribbon.closeSubpath()
+        let colors = [0xc6a7ff, 0x9d87ff, 0x65cde1, 0x89f4cc]
+        for (i, rgb) in colors.enumerated() {
+            let blade = CAShapeLayer()
+            blade.bounds = rotor.bounds
+            blade.position = CGPoint(x: 24, y: 24)
+            blade.path = ribbon
+            blade.fillColor = NSColor(srgbRed: CGFloat(rgb >> 16) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
+                                      blue: CGFloat(rgb & 255) / 255, alpha: 1).cgColor
+            blade.setAffineTransform(CGAffineTransform(rotationAngle: CGFloat(i) * .pi / 2))
+            rotor.addSublayer(blade)
+        }
+        glow.path = CGPath(ellipseIn: CGRect(x: -2, y: -2, width: 4, height: 4), transform: nil)
+        glow.fillColor = NSColor.white.cgColor
+        glow.shadowColor = NSColor.systemMint.cgColor
+        glow.shadowRadius = 4
+        glow.shadowOffset = .zero
+        glow.shadowOpacity = 0.8
+        layer?.addSublayer(rotor)
+        layer?.addSublayer(glow)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(updateMotion),
             name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
     }
     required init?(coder: NSCoder) { fatalError("Use init(frame:)") }
     override func layout() {
         super.layout()
-        orbit.position = CGPoint(x: 23, y: bounds.midY)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        rotor.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        glow.position = rotor.position
+        CATransaction.commit()
     }
-    @objc private func updateMotion() {
-        applyMotion(reduced: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
-    }
+    @objc private func updateMotion() { applyMotion(reduced: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion) }
     private func applyMotion(reduced: Bool) {
-        orbit.removeAnimation(forKey: "route")
-        orbit.isHidden = !routing
-        if routing && !reduced {
+        let angle = (rotor.presentation()?.value(forKeyPath: "transform.rotation.z") as? NSNumber)?.doubleValue ?? 0
+        rotor.removeAllAnimations()
+        glow.removeAllAnimations()
+        let rest = reduced ? 0 : angle
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        rotor.setValue(rest, forKeyPath: "transform.rotation.z")
+        glow.opacity = routing ? 1 : 0.65
+        CATransaction.commit()
+        if !reduced && routing {
             let turn = CABasicAnimation(keyPath: "transform.rotation.z")
-            turn.fromValue = 0
-            turn.toValue = Double.pi * 2
-            turn.duration = 3
+            turn.fromValue = rest
+            turn.toValue = rest + 2 * Double.pi
+            turn.duration = 3.2
             turn.repeatCount = .infinity
-            orbit.add(turn, forKey: "route")
+            turn.timingFunction = CAMediaTimingFunction(name: .linear)
+            rotor.add(turn, forKey: "route")
+            let breathe = CABasicAnimation(keyPath: "transform.scale")
+            breathe.fromValue = 1
+            breathe.toValue = 1.35
+            breathe.duration = 1.6
+            breathe.autoreverses = true
+            breathe.repeatCount = .infinity
+            breathe.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            glow.add(breathe, forKey: "breath")
+        } else if !reduced && !routing {
+            let end = rest + 0.36
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            rotor.setValue(end, forKeyPath: "transform.rotation.z")
+            CATransaction.commit()
+            let coast = CABasicAnimation(keyPath: "transform.rotation.z")
+            coast.fromValue = rest
+            coast.toValue = end
+            coast.duration = 0.38
+            coast.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            rotor.add(coast, forKey: "settle")
         }
         needsDisplay = true
     }
@@ -856,24 +908,22 @@ final class CommandLauncher: NSButton {
     }
     override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
     override func mouseExited(with event: NSEvent) { hovered = false; needsDisplay = true }
-    private var capsule: NSBezierPath {
-        NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 2), xRadius: 20, yRadius: 20)
-    }
+    private var disc: NSBezierPath { NSBezierPath(ovalIn: bounds.insetBy(dx: 3, dy: 3)) }
     override var acceptsFirstResponder: Bool { true }
-    override func drawFocusRingMask() { capsule.fill() }
+    override func drawFocusRingMask() { disc.fill() }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard disc.contains(convert(point, from: superview)) else { return nil }
+        return super.hitTest(point)
+    }
     override func draw(_ dirtyRect: NSRect) {
-        let alpha: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 1 : 0.77
-        let violet = NSColor(srgbRed: hovered ? 0.28 : 0.20, green: 0.14, blue: 0.35, alpha: alpha)
-        let ink = NSColor(srgbRed: 0.04, green: 0.11, blue: 0.13, alpha: alpha)
-        NSGradient(starting: violet, ending: ink)?.draw(in: capsule, angle: 0)
-        NSColor.white.withAlphaComponent(hovered || isHighlighted ? 0.72 : 0.32).setStroke()
-        capsule.stroke()
-        let glyph = "⌘" as NSString
-        let icon: [NSAttributedString.Key: Any] = [.foregroundColor: NSColor(srgbRed: 0.83, green: 0.77, blue: 1, alpha: 1), .font: NSFont.systemFont(ofSize: 16, weight: .medium)]
-        let label: [NSAttributedString.Key: Any] = [.foregroundColor: NSColor.white, .font: NSFont.systemFont(ofSize: 13, weight: .semibold)]
-        glyph.draw(at: NSPoint(x: 23 - glyph.size(withAttributes: icon).width / 2, y: (bounds.height - glyph.size(withAttributes: icon).height)/2), withAttributes: icon)
-        let text = title as NSString
-        text.draw(at: NSPoint(x: 42, y: (bounds.height - text.size(withAttributes: label).height)/2), withAttributes: label)
+        let alpha: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 1 : 0.96
+        let top = NSColor(srgbRed: hovered ? 0.27 : 0.20, green: 0.17, blue: 0.34, alpha: alpha)
+        let base = NSColor(srgbRed: 0.035, green: 0.075, blue: 0.12, alpha: alpha)
+        NSGradient(starting: top, ending: base)?.draw(in: disc, angle: -55)
+        NSColor.white.withAlphaComponent(hovered || isHighlighted ? 0.80 : 0.38).setStroke()
+        disc.stroke()
+        NSColor.systemMint.withAlphaComponent(routing ? 0.50 : 0.14).setStroke()
+        NSBezierPath(ovalIn: bounds.insetBy(dx: 6, dy: 6)).stroke()
     }
 }
 
@@ -2019,6 +2069,19 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private var commandCard: NSVisualEffectView?
+    private var activeSubmissions = 0
+    private var launcherPlacement: [NSLayoutConstraint] = []
+    private func placeCommandLauncher(card: NSView?) {
+        NSLayoutConstraint.deactivate(launcherPlacement)
+        if let card {
+            launcherPlacement = [commandLauncher.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -6),
+                                 commandLauncher.topAnchor.constraint(equalTo: card.topAnchor, constant: 3)]
+        } else {
+            launcherPlacement = [commandLauncher.centerXAnchor.constraint(equalTo: grid.centerXAnchor),
+                                 commandLauncher.centerYAnchor.constraint(equalTo: grid.centerYAnchor)]
+        }
+        NSLayoutConstraint.activate(launcherPlacement)
+    }
     private let commandLauncher = CommandLauncher(frame: .zero)
     private let taskEditor = NSTextView()
     private var agentChecks: [NSButton] = []
@@ -2050,6 +2113,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSLayoutConstraint.activate([background.centerXAnchor.constraint(equalTo: root.centerXAnchor),
             background.centerYAnchor.constraint(equalTo: root.centerYAnchor, constant: -16),
             background.widthAnchor.constraint(equalToConstant: 530)])
+        placeCommandLauncher(card: background)
         commandLauncher.title = "Hide card"
         let stack = NSStackView()
         stack.orientation = .vertical
@@ -2065,7 +2129,10 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate {
         heading.font = .systemFont(ofSize: 26, weight: .bold)
         let project = NSTextField(labelWithString: projectLabel)
         project.textColor = .secondaryLabelColor
-        stack.addArrangedSubview(NSStackView(views: [heading, project]))
+        let headingRow = NSStackView(views: [heading, project])
+        project.lineBreakMode = .byTruncatingTail
+        stack.addArrangedSubview(headingRow)
+        headingRow.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor, constant: -48).isActive = true
         let savedDraft = commandDrafts[projectLabel]
         if commandProject != projectLabel {
             if let prior = commandProject {
@@ -2168,6 +2235,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func closeCommandCard() {
         guard let card = commandCard else { return }
         window.makeFirstResponder(commandLauncher)
+        placeCommandLauncher(card: nil)
         card.removeFromSuperview()
         commandCard = nil
         commandLauncher.title = "Command"
@@ -2235,10 +2303,8 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 showDelivery(i, "Checking the pinned thread…")
                 let result: String
-                commandLauncher.routing = true
                 do { result = try await pane.submit(instruction, expected: url, command: true) }
                 catch { result = "Unconfirmed · connection interrupted. Inspect the thread." }
-                commandLauncher.routing = false
                 let terminal = result.hasPrefix("Sent ·") || result.hasPrefix("Unconfirmed ·")
                 if terminal { attempted[key] = result }
                 guard projectLabel == project && commandProject == project else {
@@ -2689,6 +2755,11 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ("Ivy · Telegram","Ivy","https://web.telegram.org/a/",.systemBlue)]
         panes = definitions.map { key, name, url, color in ChatPane(Service(storageKey: key, name: name, url: URL(string: url)!, color: color)) }
         for pane in panes {
+            pane.onSubmitActivity = { [weak self] began in
+                guard let self else { return }
+                self.activeSubmissions += began ? 1 : -1
+                self.commandLauncher.routing = self.activeSubmissions > 0
+            }
             pane.onPass = { [weak self, weak pane] quote in
                 if let pane { self?.pass(quote, from: pane) }
             }
@@ -2759,23 +2830,10 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate {
         commandLauncher.action = #selector(openCommandCard)
         commandLauncher.toolTip = "Show or hide the command card (⌘K)"
         commandLauncher.translatesAutoresizingMaskIntoConstraints = false
-        let glass = NSVisualEffectView()
-        glass.material = .hudWindow
-        glass.blendingMode = .withinWindow
-        glass.state = .active
-        glass.wantsLayer = true
-        glass.layer?.cornerRadius = 18
-        glass.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(commandLauncher)
-        root.addSubview(glass, positioned: .below, relativeTo: commandLauncher)
-        NSLayoutConstraint.activate([glass.leadingAnchor.constraint(equalTo: commandLauncher.leadingAnchor, constant: 2),
-            glass.trailingAnchor.constraint(equalTo: commandLauncher.trailingAnchor, constant: -2),
-            glass.topAnchor.constraint(equalTo: commandLauncher.topAnchor, constant: 2),
-            glass.bottomAnchor.constraint(equalTo: commandLauncher.bottomAnchor, constant: -2)])
-        NSLayoutConstraint.activate([commandLauncher.trailingAnchor.constraint(equalTo: grid.trailingAnchor, constant: -10),
-            commandLauncher.bottomAnchor.constraint(equalTo: grid.bottomAnchor, constant: -7),
-            commandLauncher.widthAnchor.constraint(equalToConstant: 121),
-            commandLauncher.heightAnchor.constraint(equalToConstant: 40)])
+        NSLayoutConstraint.activate([commandLauncher.widthAnchor.constraint(equalToConstant: 54),
+            commandLauncher.heightAnchor.constraint(equalTo: commandLauncher.widthAnchor)])
+        placeCommandLauncher(card: nil)
         NSLayoutConstraint.activate([grid.topAnchor.constraint(equalTo: root.topAnchor),
             grid.leadingAnchor.constraint(equalTo: root.leadingAnchor), grid.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             grid.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -8),
