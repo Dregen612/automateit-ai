@@ -37,10 +37,20 @@ jobs:
           cat verify-library.swift.fixture /dev/null > /tmp/main.swift
           swiftc -swift-version 5 /tmp/library-types.swift /tmp/main.swift -o /tmp/library-check
           /tmp/library-check
+      - name: Verify stable signing requirement across builds
+        run: |
+          app="$HOME/Applications/Relay Hub.app"
+          ditto "$app" /tmp/Next.app
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleVersion 13' /tmp/Next.app/Contents/Info.plist
+          python3 update.py sign-local /tmp/Next.app
+          requirement=$(codesign -dr - "$app" 2>&1 | sed -n 's/^designated => //p')
+          test -n "$requirement"
+          codesign --verify --strict "-R=$requirement" /tmp/Next.app
+          codesign --verify --strict "-R=$requirement" "$app"
       - name: Package tested application
         run: |
           uname -m
-          ditto -c -k --sequesterRsrc --keepParent "$HOME/Applications/Relay Workspace 11.app" Relay-Mac.zip
+          ditto -c -k --sequesterRsrc --keepParent "$HOME/Applications/Relay Hub.app" Relay-Mac.zip
       - uses: actions/upload-artifact@v4
         with:
           name: relay-${{ matrix.os }}

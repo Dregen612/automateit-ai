@@ -125,6 +125,7 @@ final class DesktopCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         config.minimumFrameInterval = CMTime(value: 1, timescale: 12)
         config.queueDepth = 3
         config.showsCursor = false
+        config.capturesAudio = false
         let capture = SCStream(filter: filter, configuration: config, delegate: self)
         try capture.addStreamOutput(self, type: .screen, sampleHandlerQueue: .main)
         stream = capture
@@ -1226,13 +1227,19 @@ final class Hub: NSObject, NSApplicationDelegate {
         if let data = Bundle.main.object(forInfoDictionaryKey: "RelayIconData") as? Data,
            let icon = NSImage(data: data) {
             NSApp.applicationIconImage = icon
-            if Bundle.main.url(forResource: "Relay", withExtension: "icns") == nil,
-               let helper = Bundle.main.url(forResource: "update", withExtension: "py") {
-                let repair = Process()
-                repair.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-                repair.arguments = [helper.path, "repair-icon", Bundle.main.bundlePath]
-                try? repair.run()
-            }
+        }
+        if let helper = Bundle.main.url(forResource: "update", withExtension: "py") {
+            let migration = Process()
+            migration.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            migration.arguments = [helper.path, "migrate-identity", Bundle.main.bundlePath]
+            do {
+                try migration.run()
+                migration.waitUntilExit()
+                if migration.terminationStatus == 42 { NSApp.terminate(nil); return }
+                if migration.terminationStatus != 0 {
+                    notice("Relay couldn’t save its permission identity", "Unlock your login keychain, then reopen Relay to retry. macOS may ask for recording access again until this succeeds.")
+                }
+            } catch { NSApp.presentError(error) }
         }
         let menu = NSMenu()
         for title in ["Relay", "Edit"] {

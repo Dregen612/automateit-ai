@@ -15,22 +15,75 @@ def install_icon(contents, info):
         (contents / "Resources/Relay.icns").write_bytes(icon)
 
 
-def repair_legacy_icon(current):
-    # Updaters shipped before v9 only stage JS, Python and Info.plist.
-    # Finish that migration on a signed copy before exchanging the bundles.
+def user_identity():
+    """Keep Relay's private signing key in the user's Keychain between releases."""
+    import fcntl
+    import hashlib
+    import secrets
+    import tempfile
+    import uuid
+
+    root = Path.home() / "Library/Application Support/Relay Workspace/Signing"
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    marker = root / "identity.sha1"
+    with (root / "identity.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if marker.exists():
+            digest = marker.read_text().strip()
+            if not re.fullmatch(r"[A-F0-9]{40}", digest):
+                raise ValueError("Relay’s saved signing identity is unreadable.")
+            return digest
+        with tempfile.TemporaryDirectory(dir=root) as temp:
+            path = Path(temp)
+            name = "Relay Local " + str(uuid.uuid4())
+            (path / "cert.conf").write_text(
+                "[req]\nprompt=no\ndistinguished_name=subject\nx509_extensions=usage\n"
+                "[subject]\nCN=" + name + "\n[usage]\nbasicConstraints=critical,CA:FALSE\n"
+                "keyUsage=critical,digitalSignature\nextendedKeyUsage=critical,codeSigning\n")
+            subprocess.run(["/usr/bin/openssl", "req", "-new", "-x509", "-newkey", "rsa:2048",
+                            "-nodes", "-sha256", "-days", "7300", "-config", "cert.conf",
+                            "-keyout", "key.pem", "-out", "cert.pem"], cwd=path, check=True)
+            password = secrets.token_urlsafe(32)
+            subprocess.run(["/usr/bin/openssl", "pkcs12", "-export", "-inkey", "key.pem", "-in", "cert.pem",
+                            "-keypbe", "PBE-SHA1-3DES", "-certpbe", "PBE-SHA1-3DES", "-macalg", "sha1",
+                            "-out", "identity.p12", "-passout", "stdin"], cwd=path, input=password.encode(), check=True)
+            keychain = subprocess.check_output(["/usr/bin/security", "default-keychain", "-d", "user"], text=True).strip().strip('"')
+            subprocess.run(["/usr/bin/security", "import", "identity.p12", "-k", keychain, "-P", password,
+                            "-x", "-T", "/usr/bin/codesign"], cwd=path, check=True)
+            der = subprocess.check_output(["/usr/bin/openssl", "x509", "-in", "cert.pem", "-outform", "der"], cwd=path)
+            digest = hashlib.sha1(der).hexdigest().upper()
+            temp_marker = path / "fingerprint"
+            temp_marker.write_text(digest)
+            temp_marker.replace(marker)
+            return digest
+
+
+def sign_local(bundle):
+    digest = user_identity()
+    requirement = 'identifier "local.relay.embeddedworkspace" and certificate leaf = H"' + digest + '"'
+    subprocess.run(["/usr/bin/codesign", "--force", "--sign", digest, "--timestamp=none",
+                    "-r", "=designated => " + requirement, str(bundle)], check=True)
+    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "-R=" + requirement, str(bundle)], check=True)
+
+
+def migrate_identity(current):
     from tempfile import TemporaryDirectory
-    contents = current / "Contents"
-    if (contents / "Resources/Relay.icns").exists():
-        return
-    info = plistlib.loads((contents / "Info.plist").read_bytes())
-    with TemporaryDirectory(prefix=".relay-icon-", dir=current.parent) as directory:
+    display = subprocess.check_output(["/usr/bin/codesign", "-dv", str(current)], stderr=subprocess.STDOUT)
+    if b"Signature=adhoc" not in display:
+        return False
+    with TemporaryDirectory(prefix=".relay-identity-", dir=current.parent) as directory:
         copy = Path(directory) / "Relay.app"
         subprocess.run(["/usr/bin/ditto", str(current), str(copy)], check=True)
+        info = plistlib.loads((copy / "Contents/Info.plist").read_bytes())
         install_icon(copy / "Contents", info)
-        subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", str(copy)], check=True)
-        subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(copy)], check=True)
-        if (current / "Contents/Info.plist").read_bytes() == (copy / "Contents/Info.plist").read_bytes():
+        sign_local(copy)
+        exchange_bundles(current, copy)
+        try:
+            subprocess.run(["/usr/bin/open", "-n", str(current)], check=True)
+        except Exception:
             exchange_bundles(current, copy)
+            raise
+    return True
 
 
 def build_number(info):
@@ -86,9 +139,7 @@ def prepare(archive, current, stage):
     env = dict(os.environ, MACOSX_DEPLOYMENT_TARGET="13.0")
     subprocess.run(["/usr/bin/xcrun", "swiftc", "-swift-version", "5", "-O", str(source),
                     "-o", str(contents / "MacOS/Relay")], env=env, check=True)
-    bundle = str(contents.parent)
-    subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", bundle], check=True)
-    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", bundle], check=True)
+    sign_local(contents.parent)
     print("Build", version, flush=True)
 
 
@@ -152,8 +203,10 @@ def online(current, stage):
 
 if __name__ == "__main__":
     try:
-        if sys.argv[1] == "repair-icon":
-            repair_legacy_icon(Path(sys.argv[2]))
+        if sys.argv[1] == "sign-local":
+            sign_local(Path(sys.argv[2]))
+        elif sys.argv[1] == "migrate-identity":
+            sys.exit(42 if migrate_identity(Path(sys.argv[2])) else 0)
         elif sys.argv[1] == "online":
             online(*map(Path, sys.argv[2:]))
         elif sys.argv[1] == "prepare":
