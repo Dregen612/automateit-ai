@@ -35,6 +35,18 @@ print("Command card selection, validation, and draft retention passed.")
 
 extension Hub {
     @MainActor func exerciseDelivery() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        missions = MissionStore(directory: folder)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let root = window.contentView!
+        root.layoutSubtreeIfNeeded()
+        precondition(commandLauncher.superview === root && !(commandLauncher.superview is NSStackView))
+        precondition(grid.frame.contains(commandLauncher.frame) && commandLauncher.accessibilityRole() == .button)
+        let beforeGrid = grid.frame
+        commandLauncher.performClick(nil)
+        commandLauncher.performClick(nil)
+        root.layoutSubtreeIfNeeded()
+        precondition(commandCard != nil && grid.frame == beforeGrid && !commandLauncher.routing)
         let cash = panes[1]
         let address = "https://chatgpt.com/c/fixture"
         func load(_ mode: String, existing: String = "", duplicate: Bool = false) async throws {
@@ -93,10 +105,32 @@ extension Hub {
         UserDefaults.standard.removeObject(forKey:"start.web.telegram.org")
         let unpinned = try await assign("unpinned",to:3)
         precondition(unpinned.hasPrefix("Blocked") && unpinned.contains("pin"))
+        precondition(!commandLauncher.routing)
         let manual = try await assign("desktop",to:0)
         precondition(manual.hasPrefix("Manual"))
         recoveryButtons[0].performClick(nil)
         precondition(deliveryLabels[0].stringValue.hasPrefix("Copied") && NSPasteboard.general.string(forType:.string) == "desktop")
+        missionBoard()
+        guard let content = boardWindow?.contentView else { fatalError("Board missing") }
+        precondition(boardCards.count == 8 && boardCards.contains { $0.receipt.hasPrefix("Copied") })
+        let commands = descendants(content).compactMap { $0 as? NSButton }
+        let done = commands.first { $0.title == "Manually completed" }!
+        precondition(done.state == .off)
+        let cardID = boardCards[done.tag].id
+        done.performClick(nil)
+        let reloaded = MissionStore(directory: folder)
+        precondition(reloaded.isComplete(cardID))
+        let stored = try reloaded.cards(project: currentProject)
+        precondition(stored.contains { $0.id == cardID && $0.receipt.hasPrefix("Copied") })
+        let other = try reloaded.cards(project: "Unrelated")
+        precondition(other.isEmpty)
+        let verified = stored.first { $0.receipt.hasPrefix("Sent ·") }!
+        precondition(missionTarget(verified) === cash)
+        UserDefaults.standard.removeObject(forKey: "start.chatgpt.com")
+        precondition(missionTarget(verified) == nil)
+        boardCommand()
+        precondition(commandCard != nil && taskEditor.string == "desktop")
+
     }
 }
 Task { @MainActor in

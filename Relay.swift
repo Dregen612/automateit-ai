@@ -778,7 +778,118 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
             "host": service.url.host ?? "", "pinned": UserDefaults.standard.url(forKey: startKey)?.absoluteString ?? ""])
         return result as? String ?? "Check this pane."
     }
+    func hasPinnedMissionURL(_ dest: String) -> Bool {
+        !isDesktop && popups.isEmpty && browser.url?.absoluteString == dest &&
+        browser.url?.scheme == "https" && browser.url?.host == service.url.host &&
+        UserDefaults.standard.url(forKey: startKey)?.absoluteString == dest
+    }
     func focus() { if isDesktop { workInDesktop() } else { window?.makeFirstResponder(active) } }
+}
+
+/// The launcher is a sibling of the grid. Its appearance never participates in pane layout.
+final class CommandLauncher: NSButton {
+    private let orbit = CAShapeLayer()
+    private var tracking: NSTrackingArea?
+    private var hovered = false
+    var routing = false { didSet { updateMotion() } }
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        isBordered = false
+        focusRingType = .exterior
+        setAccessibilityHelp("Command K opens or hides the task card.")
+        orbit.bounds = CGRect(x: 0, y: 0, width: 26, height: 26)
+        orbit.path = CGPath(ellipseIn: orbit.bounds.insetBy(dx: 2, dy: 2), transform: nil)
+        orbit.strokeColor = NSColor.systemMint.cgColor
+        orbit.fillColor = nil
+        orbit.strokeStart = 0.03
+        orbit.strokeEnd = 0.25
+        orbit.lineCap = .round
+        orbit.lineWidth = 1.5
+        orbit.isHidden = true
+        layer?.addSublayer(orbit)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(updateMotion),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+    }
+    required init?(coder: NSCoder) { fatalError("Use init(frame:)") }
+    override func layout() {
+        super.layout()
+        orbit.position = CGPoint(x: 23, y: bounds.midY)
+    }
+    @objc private func updateMotion() {
+        orbit.removeAnimation(forKey: "route")
+        orbit.isHidden = !routing
+        if routing && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let turn = CABasicAnimation(keyPath: "transform.rotation.z")
+            turn.fromValue = 0
+            turn.toValue = Double.pi * 2
+            turn.duration = 3
+            turn.repeatCount = .infinity
+            orbit.add(turn, forKey: "route")
+        }
+        needsDisplay = true
+    }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        tracking = area
+        addTrackingArea(area)
+    }
+    override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hovered = false; needsDisplay = true }
+    private var capsule: NSBezierPath {
+        NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 2), xRadius: 20, yRadius: 20)
+    }
+    override func drawFocusRingMask() { capsule.fill() }
+    override func draw(_ dirtyRect: NSRect) {
+        let alpha: CGFloat = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? 1 : 0.94
+        let violet = NSColor(srgbRed: hovered ? 0.28 : 0.20, green: 0.14, blue: 0.35, alpha: alpha)
+        let ink = NSColor(srgbRed: 0.04, green: 0.11, blue: 0.13, alpha: alpha)
+        NSGradient(starting: violet, ending: ink)?.draw(in: capsule, angle: 0)
+        NSColor.white.withAlphaComponent(hovered || isHighlighted ? 0.72 : 0.32).setStroke()
+        capsule.stroke()
+        let glyph = "⌘" as NSString
+        let icon: [NSAttributedString.Key: Any] = [.foregroundColor: NSColor(srgbRed: 0.83, green: 0.77, blue: 1, alpha: 1), .font: NSFont.systemFont(ofSize: 16, weight: .medium)]
+        let label: [NSAttributedString.Key: Any] = [.foregroundColor: NSColor.white, .font: NSFont.systemFont(ofSize: 13, weight: .semibold)]
+        glyph.draw(at: NSPoint(x: 23 - glyph.size(withAttributes: icon).width / 2, y: (bounds.height - glyph.size(withAttributes: icon).height)/2), withAttributes: icon)
+        let text = title as NSString
+        text.draw(at: NSPoint(x: 42, y: (bounds.height - text.size(withAttributes: label).height)/2), withAttributes: label)
+    }
+}
+
+struct MissionAssignment: Codable {
+    let id: UUID
+    let project: String?
+    let task: String
+    let instruction: String
+    let agent: String
+    let destination: String?
+    let date: Date
+    var receipt: String
+}
+
+struct MissionStore {
+    let directory: URL
+    func save(_ item: MissionAssignment) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try JSONEncoder().encode(item).write(to: directory.appendingPathComponent(item.id.uuidString + ".json"), options: .atomic)
+    }
+    func cards(project: String?) throws -> [MissionAssignment] {
+        guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
+        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        return try files.filter { $0.pathExtension == "json" }.map {
+            try JSONDecoder().decode(MissionAssignment.self, from: Data(contentsOf: $0))
+        }.filter { $0.project == project }.sorted { $0.date > $1.date }
+    }
+    func isComplete(_ id: UUID) -> Bool {
+        FileManager.default.fileExists(atPath: marker(id).path)
+    }
+    func setComplete(_ done: Bool, id: UUID) throws {
+        if done { try Data().write(to: marker(id), options: .atomic) }
+        else if isComplete(id) { try FileManager.default.removeItem(at: marker(id)) }
+    }
+    private func marker(_ id: UUID) -> URL { directory.appendingPathComponent(id.uuidString + ".done") }
 }
 
 final class Hub: NSObject, NSApplicationDelegate {
@@ -916,7 +1027,7 @@ final class Hub: NSObject, NSApplicationDelegate {
             window.subtitle = "Next · " + item.nextStep
         } catch { NSApp.presentError(error) }
     }
-    var currentProject: String? { didSet { if oldValue != currentProject { closeCommandCard() }; if liveID != nil && oldValue != currentProject { stopLiveContext() } } }
+    var currentProject: String? { didSet { if oldValue != currentProject { closeCommandCard(); overlayMissions.removeAll(); if boardWindow?.isVisible == true { renderBoard() } }; if liveID != nil && oldValue != currentProject { stopLiveContext() } } }
     @objc func scratchpad() {
         let key = currentProject.map { "project/" + $0 } ?? "unfiled"
         do {
@@ -1535,8 +1646,113 @@ final class Hub: NSObject, NSApplicationDelegate {
             if NSPasteboard.general.writeObjects([image]) { window.subtitle = "Grid image copied · paste into a chat to share" }
         }
     }
+    private lazy var missions = MissionStore(directory: libraryURL.deletingLastPathComponent().appendingPathComponent("Missions"))
+    private var overlayMissions: [Int: MissionAssignment] = [:]
+    private var boardWindow: NSWindow?
+    private var boardCards: [MissionAssignment] = []
+    private func recordMission(_ item: MissionAssignment) {
+        do {
+            try missions.save(item)
+            if boardWindow?.isVisible == true { renderBoard() }
+        } catch { window.subtitle = "Mission Board could not save this receipt: " + error.localizedDescription }
+    }
+    @objc func missionBoard() {
+        if boardWindow == nil {
+            let board = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 530),
+                styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+            board.minSize = NSSize(width: 460, height: 280)
+            board.isReleasedWhenClosed = false
+            board.center()
+            boardWindow = board
+        }
+        renderBoard()
+        boardWindow?.makeKeyAndOrderFront(nil)
+    }
+    private func renderBoard() {
+        guard let board = boardWindow else { return }
+        board.title = "Mission Board"
+        board.subtitle = projectLabel
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 12
+        stack.edgeInsets = NSEdgeInsets(top: 18, left: 18, bottom: 18, right: 18)
+        let oldOffset = (board.contentView as? NSScrollView)?.contentView.bounds.origin
+        board.contentView = scroll
+        scroll.documentView = stack
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([stack.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            stack.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor)])
+        stack.addArrangedSubview(NSButton(title: "Open Command card", target: self, action: #selector(boardCommand)))
+        do { boardCards = try missions.cards(project: currentProject) }
+        catch {
+            boardCards = []
+            stack.addArrangedSubview(NSTextField(wrappingLabelWithString: error.localizedDescription))
+            return
+        }
+        if boardCards.isEmpty { stack.addArrangedSubview(NSTextField(labelWithString: "Tasks assigned in this project appear here.")) }
+        for (i, item) in boardCards.enumerated() {
+            let card = NSBox()
+            card.boxType = .custom
+            card.cornerRadius = 12
+            card.fillColor = .controlBackgroundColor
+            card.borderColor = .separatorColor
+            card.contentViewMargins = NSSize(width: 12, height: 10)
+            let body = NSStackView()
+            body.orientation = .vertical
+            body.alignment = .leading
+            body.spacing = 6
+            card.contentView = body
+            let name = NSTextField(labelWithString: item.agent + "   ·   " + DateFormatter.localizedString(from: item.date, dateStyle: .short, timeStyle: .short))
+            name.textColor = .secondaryLabelColor
+            body.addArrangedSubview(name)
+            let task = NSTextField(wrappingLabelWithString: item.task)
+            task.font = .systemFont(ofSize: 15, weight: .semibold)
+            body.addArrangedSubview(task)
+            if !item.instruction.isEmpty { body.addArrangedSubview(NSTextField(wrappingLabelWithString: item.instruction)) }
+            body.addArrangedSubview(NSTextField(wrappingLabelWithString: item.receipt))
+            let done = NSButton(checkboxWithTitle: "Manually completed", target: self, action: #selector(completeMission(_:)))
+            done.tag = i
+            done.state = missions.isComplete(item.id) ? .on : .off
+            let jump = NSButton(title: "Focus pinned chat", target: self, action: #selector(jumpMission(_:)))
+            jump.tag = i
+            jump.isEnabled = missionTarget(item) != nil
+            jump.toolTip = "Available when the original pinned conversation is open."
+            body.addArrangedSubview(NSStackView(views: [done, jump]))
+            stack.addArrangedSubview(card)
+            card.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36).isActive = true
+            card.heightAnchor.constraint(equalTo: body.heightAnchor, constant: 20).isActive = true
+        }
+        board.contentView?.layoutSubtreeIfNeeded()
+        if let oldOffset { scroll.contentView.scroll(to: oldOffset); scroll.reflectScrolledClipView(scroll.contentView) }
+    }
+    private func missionTarget(_ item: MissionAssignment) -> ChatPane? {
+        guard item.project == currentProject, let dest = item.destination else { return nil }
+        return panes.first { $0.service.name == item.agent && $0.hasPinnedMissionURL(dest) }
+    }
+    @objc private func boardCommand() {
+        window.makeKeyAndOrderFront(nil)
+        if commandCard == nil { openCommandCard() }
+    }
+    @objc private func jumpMission(_ sender: NSButton) {
+        guard boardCards.indices.contains(sender.tag), let pane = missionTarget(boardCards[sender.tag]) else { renderBoard(); return }
+        closeCommandCard()
+        window.makeKeyAndOrderFront(nil)
+        layoutPanes(pane)
+        pane.focus()
+    }
+    @objc private func completeMission(_ sender: NSButton) {
+        guard boardCards.indices.contains(sender.tag) else { return }
+        do { try missions.setComplete(sender.state == .on, id: boardCards[sender.tag].id) }
+        catch { NSApp.presentError(error) }
+        renderBoard()
+    }
+
     private var commandCard: NSVisualEffectView?
-    private let commandLauncher = NSButton()
+    private let commandLauncher = CommandLauncher(frame: .zero)
     private let taskEditor = NSTextView()
     private var agentChecks: [NSButton] = []
     private var assignments: [NSTextField] = []
@@ -1644,7 +1860,7 @@ final class Hub: NSObject, NSApplicationDelegate {
             }
         }
         let tools = NSStackView()
-        for (i, name) in ["Answer board", "Live context", "Save checkpoint"].enumerated() {
+        for (i, name) in ["Answer board", "Live context", "Save checkpoint", "Mission Board"].enumerated() {
             let button = NSButton(title: name, target: self, action: #selector(commandTool(_:)))
             button.tag = i
             tools.addArrangedSubview(button)
@@ -1683,6 +1899,7 @@ final class Hub: NSObject, NSApplicationDelegate {
         switch button.tag {
         case 0: answerBoard()
         case 1: configureLive()
+        case 3: missionBoard()
         default: saveCheckpoint()
         }
     }
@@ -1699,6 +1916,16 @@ final class Hub: NSObject, NSApplicationDelegate {
         let jobs = selected.map { i -> (Int, String, String, Bool) in
             let role = assignments[i].stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             return (i, panes[i].projectURL.absoluteString, role.isEmpty ? task : task + "\n\nYour assignment: " + role, panes[i].isDesktop)
+        }
+        var batch: [Int: MissionAssignment] = [:]
+        for (i, url, _, desktop) in jobs {
+            let item = MissionAssignment(id: UUID(), project: currentProject, task: task,
+                instruction: assignments[i].stringValue, agent: panes[i].service.name,
+                destination: desktop || !panes[i].hasPinnedMissionURL(url) ? nil : url,
+                date: Date(), receipt: "No delivery receipt")
+            batch[i] = item
+            overlayMissions[i] = item
+            recordMission(item)
         }
         sending = true
         refreshCommand()
@@ -1721,16 +1948,26 @@ final class Hub: NSObject, NSApplicationDelegate {
                 }
                 showDelivery(i, "Checking the pinned thread…")
                 let result: String
+                commandLauncher.routing = true
                 do { result = try await pane.submit(instruction, expected: url, command: true) }
                 catch { result = "Unconfirmed · connection interrupted. Inspect the thread." }
+                commandLauncher.routing = false
                 let terminal = result.hasPrefix("Sent ·") || result.hasPrefix("Unconfirmed ·")
                 if terminal { attempted[key] = result }
-                guard projectLabel == project && commandProject == project else { break }
+                guard projectLabel == project && commandProject == project else {
+                    if var item = batch[i] { item.receipt = terminal ? result : "Blocked · " + result; recordMission(item) }
+                    break
+                }
                 showDelivery(i, terminal ? result : "Blocked · " + result)
             }
         }
     }
     private func showDelivery(_ i: Int, _ result: String, copy: Bool = false) {
+        if var item = overlayMissions[i], item.project == currentProject, !result.hasPrefix("Checking") {
+            item.receipt = result
+            overlayMissions[i] = item
+            recordMission(item)
+        }
         let label = deliveryLabels[i]
         label.stringValue = result
         label.toolTip = result
@@ -1755,7 +1992,7 @@ final class Hub: NSObject, NSApplicationDelegate {
     @objc func workflowMenu() {
         let menu = NSMenu()
         let items: [(String, Selector)] = [
-            ("Live context…", #selector(configureLive)), ("Copy four-pane image…", #selector(copyGrid)), ("Visual guide…", #selector(showGuide)), ("Prompt templates…", #selector(templates(_:))), ("Add Desktop Window…", #selector(pickDesktopPane)), ("Ask checked chats…", #selector(askAll)), ("Resume project", #selector(resumeProject)),
+            ("Mission Board…", #selector(missionBoard)), ("Live context…", #selector(configureLive)), ("Copy four-pane image…", #selector(copyGrid)), ("Visual guide…", #selector(showGuide)), ("Prompt templates…", #selector(templates(_:))), ("Add Desktop Window…", #selector(pickDesktopPane)), ("Ask checked chats…", #selector(askAll)), ("Resume project", #selector(resumeProject)),
             ("Answer board…", #selector(answerBoard)), ("Action inbox…", #selector(inbox)), ("Preview Ivy briefing…", #selector(briefIvy)),
             ("Search all project notes…", #selector(searchNotes)), ("Ask about this workspace…", #selector(askNotes))]
         for (name, action) in items {
@@ -2232,21 +2469,13 @@ final class Hub: NSObject, NSApplicationDelegate {
         commandLauncher.title = "Command"
         commandLauncher.target = self
         commandLauncher.action = #selector(openCommandCard)
-        commandLauncher.image = NSImage(systemSymbolName: "command", accessibilityDescription: nil)
-        commandLauncher.imagePosition = .imageLeading
-        commandLauncher.font = .systemFont(ofSize: 13, weight: .semibold)
-        commandLauncher.isBordered = false
-        commandLauncher.contentTintColor = .white
-        commandLauncher.wantsLayer = true
-        commandLauncher.layer?.cornerRadius = 17
-        commandLauncher.layer?.backgroundColor = NSColor(srgbRed: 0.31, green: 0.22, blue: 0.65, alpha: 1).cgColor
         commandLauncher.toolTip = "Show or hide the command card (⌘K)"
         commandLauncher.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(commandLauncher)
         NSLayoutConstraint.activate([commandLauncher.trailingAnchor.constraint(equalTo: grid.trailingAnchor, constant: -10),
             commandLauncher.bottomAnchor.constraint(equalTo: grid.bottomAnchor, constant: -7),
-            commandLauncher.widthAnchor.constraint(equalToConstant: 112),
-            commandLauncher.heightAnchor.constraint(equalToConstant: 34)])
+            commandLauncher.widthAnchor.constraint(equalToConstant: 121),
+            commandLauncher.heightAnchor.constraint(equalToConstant: 40)])
         NSLayoutConstraint.activate([grid.topAnchor.constraint(equalTo: root.topAnchor),
             grid.leadingAnchor.constraint(equalTo: root.leadingAnchor), grid.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             grid.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -8),
