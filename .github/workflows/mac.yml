@@ -33,7 +33,7 @@ jobs:
       - name: Package tested application
         run: |
           uname -m
-          ditto -c -k --sequesterRsrc --keepParent "$HOME/Applications/Relay Workspace 10.app" Relay-Mac.zip
+          ditto -c -k --sequesterRsrc --keepParent "$HOME/Applications/Relay Workspace 11.app" Relay-Mac.zip
       - uses: actions/upload-artifact@v4
         with:
           name: relay-${{ matrix.os }}
