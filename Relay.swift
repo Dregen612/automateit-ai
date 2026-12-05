@@ -1682,6 +1682,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
                     let replies = try await panes[3].ivyReplies(expected: url, id: id)
                     guard ivySession == id, currentProject == project, ivyChat == url else { break }
                     if let answer = replies.compactMap({ IvyAnswer.parse($0, id: id) }).last {
+                        recordIvyExchange(request: words, reply: answer.reply)
                         proposed = answer.steps
                         if ivyRequest.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) == words { ivyRequest.stringValue = "" }
                         planButton.isEnabled = !proposed.isEmpty
@@ -1756,6 +1757,19 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
     private var ivyMicTarget: String?
     private var ivyMic = false
     private let ivyRequest = NSTextField()
+    private var ivyExchanges: [String?: [String]] = [:]
+    private let ivyHistory = NSTextView()
+    private func recordIvyExchange(request: String, reply: String) {
+        var exchanges = ivyExchanges[currentProject] ?? []
+        exchanges.append("You\n" + request + "\n\nIvy\n" + reply)
+        ivyExchanges[currentProject] = Array(exchanges.suffix(20))
+        refreshIvyHistory()
+    }
+    private func refreshIvyHistory() {
+        let entries = ivyExchanges[currentProject] ?? []
+        ivyHistory.string = entries.isEmpty ? "Your first exchange will appear here when Ivy replies." : entries.joined(separator: "\n\n────────\n\n")
+        ivyHistory.scrollRangeToVisible(NSRange(location: ivyHistory.string.utf16.count, length: 0))
+    }
     private let ivyStatus = NSTextField(wrappingLabelWithString: "")
     private let ivyTalk = NSButton()
     private var ivyWindow: NSWindow?
@@ -1764,7 +1778,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
     private var ivyDraftProject: String?
     private func openIvyVoicePanel() {
         if ivyWindow == nil {
-            let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 300),
+            let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 510),
                 styleMask: [.titled, .closable], backing: .buffered, defer: false)
             panel.title = "Ivy"
             panel.isReleasedWhenClosed = false
@@ -1806,6 +1820,25 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
             ivyStatus.font = .systemFont(ofSize: 12)
             content.addArrangedSubview(ivyStatus)
             ivyStatus.widthAnchor.constraint(equalTo: ivyRequest.widthAnchor).isActive = true
+            let historyHeading = NSTextField(labelWithString: "Recent conversation")
+            historyHeading.font = .systemFont(ofSize: 13, weight: .semibold)
+            content.addArrangedSubview(historyHeading)
+            let scroll = NSScrollView()
+            scroll.hasVerticalScroller = true
+            scroll.borderType = .bezelBorder
+            ivyHistory.isEditable = false
+            ivyHistory.isSelectable = true
+            ivyHistory.isRichText = false
+            ivyHistory.font = .systemFont(ofSize: 13)
+            ivyHistory.textContainerInset = NSSize(width: 8, height: 8)
+            ivyHistory.isVerticallyResizable = true
+            ivyHistory.autoresizingMask = [.width]
+            ivyHistory.textContainer?.widthTracksTextView = true
+            ivyHistory.setAccessibilityLabel("Recent conversation with Ivy")
+            scroll.documentView = ivyHistory
+            content.addArrangedSubview(scroll)
+            scroll.widthAnchor.constraint(equalTo: ivyRequest.widthAnchor).isActive = true
+            scroll.heightAnchor.constraint(equalToConstant: 150).isActive = true
             panel.contentView = content
             panel.center()
             ivyWindow = panel
@@ -1819,6 +1852,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
             ivyRequest.stringValue = ivyProjectDrafts[key] ?? ""
             ivyStatus.stringValue = ""
         }
+        refreshIvyHistory()
         ivyWindow?.subtitle = projectLabel
         ivyWindow?.makeKeyAndOrderFront(nil)
     }

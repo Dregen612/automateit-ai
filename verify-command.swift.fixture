@@ -229,6 +229,8 @@ extension Hub {
         ivyAsk.performClick(nil)
         for _ in 0..<140 where ivyJob != nil { try await Task.sleep(nanoseconds:100_000_000) }
         precondition(ivyStatus.stringValue == "I can draft that." && proposed.count == 1 && planButton.isEnabled, "Ivy: " + ivyStatus.stringValue)
+        precondition(ivyHistory.string == "You\nReview the plan\n\nIvy\nI can draft that.")
+        precondition(ivyExchanges[currentProject]?.count == 1)
         precondition(!ivyMic && !liveIvy && ivyRequest.stringValue.isEmpty)
         let fake = UUID()
         precondition(IvyAnswer.parse("{\"reply\":\"hi\",\"steps\":[],\"relay\":\"wrong\"}", id:fake) == nil)
