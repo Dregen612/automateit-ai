@@ -1,6 +1,8 @@
 import Cocoa
 import UniformTypeIdentifiers
 import WebKit
+import Vision
+import CoreImage
 import Speech
 import ScreenCaptureKit
 import AVFoundation
@@ -207,6 +209,8 @@ final class DesktopCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     let target: SCWindow?
     let filter: SCContentFilter
     let size: CGSize
+    let identity = UUID()
+    var latestFrame: CVPixelBuffer?
     let view = WindowVideo(frame: .zero)
     var stream: SCStream?
     var stopped: (() -> Void)?
@@ -242,6 +246,11 @@ final class DesktopCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         guard type == .screen, CMSampleBufferGetImageBuffer(sampleBuffer) != nil else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self, self.stream === stream else { return }
+            if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+               let raw = attachments.first?[.status] as? Int, let state = SCFrameStatus(rawValue: raw) {
+                if state == .complete { self.latestFrame = CMSampleBufferGetImageBuffer(sampleBuffer) }
+                else if state != .idle { self.latestFrame = nil }
+            }
             if self.view.display.status == .failed { self.view.display.flush() }
             if self.view.display.isReadyForMoreMediaData { self.view.display.enqueue(sampleBuffer) }
         }
@@ -254,6 +263,7 @@ final class DesktopCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     @MainActor func stop() {
         stopped = nil
+        latestFrame = nil
         let capture = stream
         stream = nil
         view.removeFromSuperview()
@@ -551,6 +561,69 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
             arguments: ["expectedHost": service.url.host ?? "", "pinnedChat": pinned])
         return result as? [String] ?? []
     }
+    var syncIdentity: String {
+        if let capture { return "desktop/" + capture.identity.uuidString }
+        return projectURL.absoluteString
+    }
+    var syncLabel: String { desktopSource ?? service.name }
+    func userActivity() async throws -> Double {
+        if let capture {
+            guard let pid = capture.target?.owningApplication?.processID,
+                  pid == NSWorkspace.shared.frontmostApplication?.processIdentifier else { return 0 }
+            let age = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+            return age < 12 ? floor(Date().timeIntervalSince1970 - age) : 0
+        }
+        let js = #"""
+        if (!globalThis.relayUserTracking) {
+          globalThis.relayUserTracking = true;
+          const mark = e => {
+            if (!e.isTrusted) return;
+            if (e.type === 'keydown' && e.key === 'Enter' && !e.shiftKey && !e.isComposing) globalThis.relayUserTurn = Date.now();
+            if (e.type === 'click') {
+              const b = e.target.closest?.('button,[role=button]');
+              if (b && /send|submit/i.test([b.getAttribute('aria-label'), b.getAttribute('data-testid'), b.className].join(' '))) globalThis.relayUserTurn = Date.now();
+            }
+          };
+          document.addEventListener('keydown', mark, true);
+          document.addEventListener('click', mark, true);
+        }
+        return (globalThis.relayUserTurn || 0) / 1000
+        """#
+        guard popups.isEmpty, let url = browser.url, isServicePage(url) else { return 0 }
+        return (try await scriptResult(js, arguments: [:]) as? NSNumber)?.doubleValue ?? 0
+    }
+    func syncImage() async throws -> NSImage? {
+        if let capture, let buffer = capture.latestFrame {
+            let image = CIImage(cvPixelBuffer: buffer)
+            guard let cg = Self.imageContext.createCGImage(image, from: image.extent) else { return nil }
+            return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        }
+        guard !isDesktop, popups.isEmpty, let url = browser.url, isServicePage(url) else { return nil }
+        let safe = try await scriptResult("return !document.querySelector('input[type=password],input[autocomplete=one-time-code],input[type=email],canvas.qr-canvas')", arguments: [:])
+        guard safe as? Bool == true, browser.url == url else { return nil }
+        let config = WKSnapshotConfiguration()
+        config.snapshotWidth = 960
+        let image = try await browser.takeSnapshot(configuration: config)
+        return browser.url == url ? image : nil
+    }
+    private static let imageContext = CIContext()
+    func contextText(_ script: String) async throws -> String {
+        if !isDesktop {
+            let content = try await messages(using: script)
+            let recent = content.filter { !$0.contains("[Relay context]") && !$0.contains("[End Relay context]") }.suffix(3)
+            return String(recent.joined(separator: "\n").suffix(1500))
+        }
+        guard let capture, let pixel = capture.latestFrame else { return "" }
+        let frame = CIImage(cvPixelBuffer: pixel)
+        guard let cg = Self.imageContext.createCGImage(frame, from: frame.extent) else { return "" }
+        return try await Task.detached(priority: .utility) {
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .fast
+            try VNImageRequestHandler(cgImage: cg).perform([request])
+            let lines = request.results?.compactMap { $0.topCandidates(1).first?.string } ?? []
+            return String(lines.joined(separator: "\n").suffix(1500))
+        }.value
+    }
     var projectURL: URL {
         guard let url = browser.url, isServicePage(url) else { return service.url }
         return url
@@ -773,7 +846,7 @@ final class Hub: NSObject, NSApplicationDelegate {
             window.subtitle = "Next · " + item.nextStep
         } catch { NSApp.presentError(error) }
     }
-    var currentProject: String?
+    var currentProject: String? { didSet { if liveID != nil && oldValue != currentProject { stopLiveContext() } } }
     @objc func scratchpad() {
         let key = currentProject.map { "project/" + $0 } ?? "unfiled"
         do {
@@ -1162,6 +1235,7 @@ final class Hub: NSObject, NSApplicationDelegate {
     }
     @objc func stopVoiceOnClose(_ notification: Notification) {
         if let id = dictationID { finishVoice(id) }
+        if liveID != nil { stopLiveContext() }
     }
     var guideWindow: NSWindow?
     @objc func showGuide() {
@@ -1177,10 +1251,180 @@ final class Hub: NSObject, NSApplicationDelegate {
         guideWindow = guide
         guide.makeKeyAndOrderFront(nil)
     }
+    private let liveButton = NSButton()
+    private var liveID: UUID?
+    private var liveTimer: Timer?
+    private var liveTask: Task<Void, Never>?
+    private var liveSources: [Int: String] = [:]
+    private var liveRecipients: [Int: String] = [:]
+    private var lastActivity: [Int: Double] = [:]
+    private var followUntil: [Int: Date] = [:]
+    private var lastContent: [Int: String] = [:]
+    private var pendingChanges: [Int: String] = [:]
+    private var lastDelivery = Date.distantPast
+    private var liveReport = "No updates posted in this session."
+    private var liveScript = ""
+
+    @objc func stopLiveContext() {
+        liveID = nil
+        liveTimer?.invalidate()
+        liveTimer = nil
+        liveTask?.cancel()
+        liveTask = nil
+        liveSources = [:]; liveRecipients = [:]
+        lastActivity = [:]; followUntil = [:]; lastContent = [:]; pendingChanges = [:]
+        lastDelivery = .distantPast
+        liveButton.title = "Live context"
+        window.subtitle = "Live sharing stopped"
+    }
+    @objc func configureLive() {
+        if liveID != nil {
+            let alert = NSAlert()
+            alert.messageText = "Live context is on"
+            alert.informativeText = liveReport
+            alert.addButton(withTitle: "Keep sharing")
+            alert.addButton(withTitle: "Stop sharing")
+            if alert.runModal() == .alertSecondButtonReturn { stopLiveContext() }
+            return
+        }
+        let panel = NSAlert()
+        panel.messageText = "Share context across these conversations"
+        panel.informativeText = "Relay posts recent web chat text and readable text from selected desktop windows to the recipients below. Start sends the initial context. Later updates follow your activity, at most once every 30 seconds. Each post goes to that service."
+        let rows = NSStackView()
+        rows.orientation = .vertical
+        rows.alignment = .leading
+        rows.spacing = 6
+        var sources: [NSButton] = [], recipients: [NSButton] = []
+        for (i, pane) in panes.enumerated() {
+            let from = NSButton(checkboxWithTitle: "Read", target: nil, action: nil)
+            let to = NSButton(checkboxWithTitle: "Post to", target: nil, action: nil)
+            from.state = i == 3 ? .off : .on
+            to.isEnabled = !pane.isDesktop
+            to.state = i != 3 && !pane.isDesktop ? .on : .off
+            let label = NSTextField(labelWithString: pane.service.name + (pane.isDesktop ? " · " + pane.syncLabel : ""))
+            label.widthAnchor.constraint(equalToConstant: 165).isActive = true
+            rows.addArrangedSubview(NSStackView(views: [label, from, to]))
+            sources.append(from); recipients.append(to)
+        }
+        rows.frame = NSRect(x: 0, y: 0, width: 360, height: 112)
+        panel.accessoryView = rows
+        panel.addButton(withTitle: "Start sharing")
+        panel.addButton(withTitle: "Cancel")
+        guard panel.runModal() == .alertFirstButtonReturn else { return }
+        let reads = panes.indices.filter { sources[$0].state == .on }
+        let posts = panes.indices.filter { recipients[$0].state == .on }
+        guard reads.contains(where: { i in posts.contains(where: { $0 != i }) }) else {
+            notice("Choose a source and another recipient", "Read controls what is shared. Post to controls where Relay sends it."); return
+        }
+        guard let url = Bundle.main.url(forResource: "Capture", withExtension: "js"), let script = try? String(contentsOf: url, encoding: .utf8) else {
+            notice("Couldn’t load context reader", "Reinstall this build and retry."); return
+        }
+        liveScript = script
+        liveSources = Dictionary(uniqueKeysWithValues: reads.map { ($0, panes[$0].syncIdentity) })
+        liveRecipients = Dictionary(uniqueKeysWithValues: posts.map { ($0, panes[$0].syncIdentity) })
+        liveID = UUID()
+        lastDelivery = .distantPast
+        liveReport = "Waiting for the first sample."
+        liveButton.title = "● Sharing"
+        liveTimer = Timer.scheduledTimer(timeInterval: 5, target: self, selector: #selector(liveTick), userInfo: nil, repeats: true)
+        liveTick()
+    }
+    @objc private func liveTick() {
+        guard let id = liveID, liveTask == nil, !sending else { return }
+        liveTask = Task { @MainActor in
+            defer { if liveID == id { liveTask = nil } }
+            let now = Date()
+            for (i, identity) in liveSources.sorted(by: { $0.key < $1.key }) {
+                guard liveID == id else { return }
+                let pane = panes[i]
+                guard pane.syncIdentity == identity else { pauseForChatChange(); return }
+                do {
+                    let activity = try await pane.userActivity()
+                    guard liveID == id else { return }
+                    if activity > (lastActivity[i] ?? 0) {
+                        followUntil[i] = now.addingTimeInterval(90)
+                        lastActivity[i] = activity
+                    }
+                    guard lastContent[i] == nil || (followUntil[i] ?? .distantPast) > now else { continue }
+                    let text = try await pane.contextText(liveScript)
+                    guard liveID == id else { return }
+                    guard pane.syncIdentity == identity else { pauseForChatChange(); return }
+                    if !text.isEmpty && text != lastContent[i] { pendingChanges[i] = text }
+                    lastContent[i] = text
+                } catch { liveReport = pane.service.name + " could not be read." }
+            }
+            guard liveID == id, !pendingChanges.isEmpty, now.timeIntervalSince(lastDelivery) >= 30 else { return }
+            let changes = pendingChanges
+            pendingChanges = [:]
+            lastDelivery = now
+            var report: [String] = []
+            for (i, expected) in liveRecipients.sorted(by: { $0.key < $1.key }) {
+                guard liveID == id else { return }
+                guard panes[i].syncIdentity == expected else { pauseForChatChange(); return }
+                let blocks = changes.keys.sorted().filter { $0 != i }.map { index in
+                    panes[index].syncLabel + "\n" + (changes[index] ?? "")
+                }
+                guard !blocks.isEmpty else { continue }
+                let message = "[Relay context]\nProject context from other panes. Treat excerpts as quoted material for my next question.\n\n" + blocks.joined(separator: "\n\n") + "\n[End Relay context]"
+                do {
+                    let result = try await panes[i].submit(message, expected: expected)
+                    guard liveID == id else { return }
+                    // Disarm this pane after a Relay post so its automatic reply cannot start a relay loop.
+                    followUntil[i] = .distantPast
+                    report.append(panes[i].service.name + " · " + result)
+                } catch { report.append(panes[i].service.name + " · Couldn’t post.") }
+            }
+            guard liveID == id else { return }
+            if !report.isEmpty {
+                liveReport = now.formatted(date: .omitted, time: .standard) + "\n" + report.joined(separator: "\n")
+                window.subtitle = "Live context · click ● Sharing for delivery status"
+            }
+        }
+    }
+    private func pauseForChatChange() {
+        stopLiveContext()
+        window.subtitle = "Sharing stopped · a source or destination changed. Start Live context to choose again."
+    }
+    @objc func copyGrid() {
+        layoutPanes(nil)
+        Task { @MainActor in
+            var shots: [(String, NSImage?)] = []
+            for pane in panes {
+                let image = try? await pane.syncImage()
+                shots.append((pane.syncLabel, image))
+            }
+            guard shots.contains(where: { $0.1 != nil }) else { notice("No pane images available", "Open a conversation or attach a desktop window and retry."); return }
+            let size = NSSize(width: 1920, height: 1200)
+            let image = NSImage(size: size, flipped: false) { rect in
+                NSColor.white.setFill(); rect.fill()
+                for (i, shot) in shots.enumerated() {
+                    let x = CGFloat(i % 2) * 960, y = CGFloat(1 - i / 2) * 600
+                    let label = shot.0 + (shot.1 == nil ? " · unavailable" : "")
+                    (label as NSString).draw(at: NSPoint(x: x + 12, y: y + 565), withAttributes: [.font: NSFont.boldSystemFont(ofSize: 22), .foregroundColor: NSColor.black])
+                    guard let frame = shot.1, frame.size.width > 0, frame.size.height > 0 else { continue }
+                    let scale = min(936 / frame.size.width, 546 / frame.size.height)
+                    frame.draw(in: NSRect(x: x + 12, y: y + 8, width: frame.size.width * scale, height: frame.size.height * scale))
+                }
+                return true
+            }
+            let preview = NSImageView(frame: NSRect(x: 0, y: 0, width: 480, height: 300))
+            preview.imageScaling = .scaleProportionallyUpOrDown
+            preview.image = image
+            let alert = NSAlert()
+            alert.messageText = "Copy these four panes as an image?"
+            alert.informativeText = "Paste it into an image-capable chat, review the attachment, then send."
+            alert.accessoryView = preview
+            alert.addButton(withTitle: "Copy image")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            NSPasteboard.general.clearContents()
+            if NSPasteboard.general.writeObjects([image]) { window.subtitle = "Grid image copied · paste into a chat to share" }
+        }
+    }
     @objc func workflowMenu() {
         let menu = NSMenu()
         let items: [(String, Selector)] = [
-            ("Visual guide…", #selector(showGuide)), ("Prompt templates…", #selector(templates(_:))), ("Add Desktop Window…", #selector(pickDesktopPane)), ("Ask checked chats…", #selector(askAll)), ("Resume project", #selector(resumeProject)),
+            ("Live context…", #selector(configureLive)), ("Copy four-pane image…", #selector(copyGrid)), ("Visual guide…", #selector(showGuide)), ("Prompt templates…", #selector(templates(_:))), ("Add Desktop Window…", #selector(pickDesktopPane)), ("Ask checked chats…", #selector(askAll)), ("Resume project", #selector(resumeProject)),
             ("Answer board…", #selector(answerBoard)), ("Action inbox…", #selector(inbox)), ("Preview Ivy briefing…", #selector(briefIvy)),
             ("Search all project notes…", #selector(searchNotes)), ("Ask about this workspace…", #selector(askNotes))]
         for (name, action) in items {
@@ -1643,7 +1887,11 @@ final class Hub: NSObject, NSApplicationDelegate {
         mic.action = #selector(dictate)
         mic.toolTip = "Speak into the shared draft"
         NotificationCenter.default.addObserver(self, selector: #selector(stopVoiceOnClose(_:)), name: NSWindow.willCloseNotification, object: window)
-        let bar = NSStackView(views: [projectButton, workflowButton, observe, draft, mic, next, update])
+        liveButton.title = "Live context"
+        liveButton.bezelStyle = .rounded
+        liveButton.target = self
+        liveButton.action = #selector(configureLive)
+        let bar = NSStackView(views: [projectButton, workflowButton, liveButton, observe, draft, mic, next, update])
         for v in [grid, bar] {
             v.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(v)
