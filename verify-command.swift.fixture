@@ -219,7 +219,11 @@ extension Hub {
             </script>
             """)
         try await Task.sleep(nanoseconds:600_000_000)
-        UserDefaults.standard.set(ivyURL,forKey:"start.web.telegram.org")
+        UserDefaults.standard.removeObject(forKey:"start.web.telegram.org")
+        toggleIvyLive()
+        precondition(ivyChat == nil && !liveIvy && ivyStatus.stringValue.contains("Connect this chat"))
+        precondition(!ivy.connectPrivateChat(URL(string:"https://web.telegram.org/a/#124")!))
+        precondition(ivy.connectPrivateChat(ivyURL) && ivyChat == ivyURL.absoluteString)
         openIvyVoicePanel()
         ivyRequest.stringValue = "Review the plan"
         ivyAsk.performClick(nil)

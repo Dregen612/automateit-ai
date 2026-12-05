@@ -803,6 +803,18 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         """#
         return try await scriptResult(script, arguments: ["expected": expected, "id": id.uuidString]) as? [String] ?? []
     }
+    var privateTelegramURL: URL? {
+        guard !isDesktop, popups.isEmpty, let url = browser.url,
+              service.url.host == "web.telegram.org", url.host == service.url.host, url.scheme == "https",
+              ["/a/", "/k/", "/a", "/k"].contains(url.path), let peer = url.fragment,
+              peer.range(of: "^[1-9][0-9]*$", options: .regularExpression) != nil else { return nil }
+        return url
+    }
+    func connectPrivateChat(_ expected: URL) -> Bool {
+        guard privateTelegramURL == expected else { return false }
+        pin()
+        return hasPinnedMissionURL(expected.absoluteString)
+    }
     func hasPinnedMissionURL(_ dest: String) -> Bool {
         !isDesktop && popups.isEmpty && browser.url?.absoluteString == dest &&
         browser.url?.scheme == "https" && browser.url?.host == service.url.host &&
@@ -1530,18 +1542,44 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
     private var proposed: [IvyStep] = []
     private var boundPanes: [String] = []
     private var ivyChat: String? {
-        let pane = panes[3], url = pane.projectURL
-        guard pane.hasPinnedMissionURL(url.absoluteString), url.host == "web.telegram.org",
-              ["/a/", "/k/", "/a", "/k"].contains(url.path),
-              let peer = url.fragment, peer.range(of: "^[1-9][0-9]*$", options: .regularExpression) != nil else { return nil }
+        guard let url = panes[3].privateTelegramURL, panes[3].hasPinnedMissionURL(url.absoluteString) else { return nil }
         return url.absoluteString
+    }
+    private var ivyConnectionHint: String {
+        if panes[3].isDesktop { return "Live voice uses Telegram Web. Choose Show Telegram to open it in the Ivy pane." }
+        if panes[3].privateTelegramURL != nil { return "Choose Connect this chat to Ivy to link the open conversation." }
+        return "Choose Show Telegram, then open Ivy’s direct chat. Relay needs a private chat address ending in a numeric ID. Click the center orb to return."
+    }
+    @objc private func showIvyTelegram() {
+        let pane = panes[3]
+        if pane.isDesktop {
+            guard review("Switch the Ivy pane to Telegram Web?", text: "This replaces the desktop preview in the Ivy pane. Open your conversation with Ivy there, then click the center orb.", confirm: "Use Telegram Web") != nil else { return }
+            pane.useWebPane()
+        }
+        layoutPanes(nil)
+        ivyWindow?.orderOut(nil)
+        window.makeKeyAndOrderFront(nil)
+        pane.focus()
+    }
+    @objc private func connectIvyChat() {
+        let pane = panes[3]
+        guard !liveIvy, ivyJob == nil, dictationID == nil else { ivyStatus.stringValue = "Finish the current voice turn before connecting a chat."; return }
+        if ivyChat != nil { ivyStatus.stringValue = "Ivy is connected. Choose Start live conversation."; return }
+        guard let url = pane.privateTelegramURL else { ivyStatus.stringValue = ivyConnectionHint; return }
+        let alert = NSAlert()
+        alert.messageText = "Is this your conversation with Ivy?"
+        alert.informativeText = (pane.browser.title ?? "Telegram") + "\n" + url.absoluteString + "\nRelay will send your voice turns to this chat."
+        alert.addButton(withTitle: "Connect")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        ivyStatus.stringValue = pane.connectPrivateChat(url) ? "Ivy is connected. Choose Start live conversation." : "The chat changed. Open Ivy’s chat and connect again."
     }
     @objc private func ivyOrb() {
         if commandCard != nil { closeCommandCard(); return }
         openIvyVoicePanel()
         if liveIvy { endIvyLive(); return }
         guard ivyChat != nil else {
-            ivyStatus.stringValue = "Open Ivy’s private Telegram conversation in the web pane and pin it with ••• → Pin current chat as start page."
+            ivyStatus.stringValue = ivyConnectionHint
             return
         }
         if ivyJob == nil && proposed.isEmpty && ivyRequest.stringValue.isEmpty { toggleIvyLive() }
@@ -1576,8 +1614,13 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
     }
     @objc private func toggleIvyLive() {
         if liveIvy { endIvyLive(); return }
-        guard !sending, ivyChat != nil, ivyJob == nil, proposed.isEmpty, dictationID == nil, ivyRequest.stringValue.isEmpty else {
-            ivyStatus.stringValue = "Pin Ivy’s private web chat and finish the current draft or plan before going live."
+        guard ivyChat != nil else { ivyStatus.stringValue = ivyConnectionHint; return }
+        guard !sending else { ivyStatus.stringValue = "Wait for the current assignment to finish."; return }
+        guard ivyJob == nil else { ivyStatus.stringValue = "Waiting for Ivy’s current reply."; return }
+        guard proposed.isEmpty else { ivyStatus.stringValue = "Choose Review actions to finish the pending plan."; return }
+        guard dictationID == nil else { ivyStatus.stringValue = "Stop the current dictation before going live."; return }
+        guard ivyRequest.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            ivyStatus.stringValue = "Choose Ask Ivy to send your draft, or clear the request field before going live."
             return
         }
         liveIvy = true
@@ -1606,7 +1649,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
         let words = ivyRequest.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !sending else { endIvyLive(); ivyStatus.stringValue = "Another assignment is in progress. Your words are saved here."; return }
         guard ivyJob == nil, !ivyMic, !words.isEmpty else { return }
-        guard let url = ivyChat else { endIvyLive(); ivyStatus.stringValue = "Open and pin Ivy’s private Telegram web chat first."; return }
+        guard let url = ivyChat else { endIvyLive(); ivyStatus.stringValue = ivyConnectionHint; return }
         let id = UUID(), project = currentProject
         let tools = ivyTools.map { $0.0 }.joined(separator: ", ")
         let prompt = """
@@ -1733,6 +1776,9 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
             let heading = NSTextField(labelWithString: "Talk to Ivy")
             heading.font = .systemFont(ofSize: 24, weight: .semibold)
             content.addArrangedSubview(heading)
+            let connect = NSButton(title: "Connect this chat to Ivy…", target: self, action: #selector(connectIvyChat))
+            let telegram = NSButton(title: "Show Telegram", target: self, action: #selector(showIvyTelegram))
+            content.addArrangedSubview(NSStackView(views: [connect, telegram]))
             ivyRequest.placeholderString = "Speak or type your request"
             ivyRequest.setAccessibilityLabel("Request for Ivy")
             content.addArrangedSubview(ivyRequest)
@@ -1795,7 +1841,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
             return
         }
         guard !finishingVoice else { return }
-        guard let target = ivyChat else { endIvyLive(); ivyStatus.stringValue = "Pin Ivy’s private chat first."; return }
+        guard let target = ivyChat else { endIvyLive(); ivyStatus.stringValue = ivyConnectionHint; return }
         ivyMicTarget = target
         ivyMic = true
         ivyStatus.stringValue = "Opening microphone…"
