@@ -70,7 +70,7 @@ extension Hub {
                 <form onsubmit="return false"><textarea id="prompt-textarea">\(existing)</textarea>
                 <button type="button" data-testid="send-button" onclick="record()">Send</button></form>
                 <script>
-                window.clicks=0;function record(){clicks++;let f=document.querySelector('textarea'),t=f.value;f.value='';
+                window.clicks=0;function record(){clicks++;let f=document.querySelector('textarea'),t=f.value;window.submitted=t;f.value='';
                 if ('\(mode)'==='delay')setTimeout(()=>{let n=document.createElement('div');n.dataset.messageAuthorRole='user';n.innerText=t;document.querySelector('main').append(n)},500)}
                 </script>
                 """
@@ -159,7 +159,7 @@ extension Hub {
         refreshCommand()
         dispatchButton.performClick(nil)
         for _ in 0..<160 where sending { try await Task.sleep(nanoseconds:100_000_000) }
-        let posted = try await cash.browser.evaluateJavaScript("document.querySelector('main').innerText") as! String
+        let posted = try await cash.browser.evaluateJavaScript("window.submitted") as! String
         precondition(posted == versions[0].message(project: projectLabel), "Shared brief text: " + posted)
         catchUpAgents()
         precondition(received(versions[0], pane:cash) && agentChecks[1].state == .off)
