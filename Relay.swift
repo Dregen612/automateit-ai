@@ -848,10 +848,24 @@ final class Hub: NSObject, NSApplicationDelegate {
     var sending = false
     var projectLabel: String { currentProject ?? "Unfiled" }
 
+    var guideWindow: NSWindow?
+    @objc func showGuide() {
+        if let guideWindow { guideWindow.makeKeyAndOrderFront(nil); return }
+        guard let html = Bundle.main.object(forInfoDictionaryKey: "RelayVisualGuide") as? String else { return }
+        let guide = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 780),
+                             styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
+        guide.title = "Relay Visual Guide"
+        guide.isReleasedWhenClosed = false
+        guide.contentView = WKWebView(frame: .zero)
+        (guide.contentView as? WKWebView)?.loadHTMLString(html, baseURL: nil)
+        guide.center()
+        guideWindow = guide
+        guide.makeKeyAndOrderFront(nil)
+    }
     @objc func workflowMenu() {
         let menu = NSMenu()
         let items: [(String, Selector)] = [
-            ("Add Desktop Window…", #selector(pickDesktopPane)), ("Ask checked chats…", #selector(askAll)), ("Resume project", #selector(resumeProject)),
+            ("Visual guide…", #selector(showGuide)), ("Add Desktop Window…", #selector(pickDesktopPane)), ("Ask checked chats…", #selector(askAll)), ("Resume project", #selector(resumeProject)),
             ("Answer board…", #selector(answerBoard)), ("Action inbox…", #selector(inbox)), ("Preview Ivy briefing…", #selector(briefIvy)),
             ("Search all project notes…", #selector(searchNotes)), ("Ask about this workspace…", #selector(askNotes))]
         for (name, action) in items {
@@ -1254,6 +1268,10 @@ final class Hub: NSObject, NSApplicationDelegate {
         for (title, action, key) in [("Undo","undo:","z"),("Cut","cut:","x"),("Copy","copy:","c"),("Paste","paste:","v"),("Select All","selectAll:","a")] {
             menu.items[1].submenu?.addItem(withTitle: title, action: Selector(action), keyEquivalent: key)
         }
+        let help = NSMenuItem()
+        menu.addItem(help)
+        help.submenu = NSMenu(title: "Help")
+        help.submenu?.addItem(withTitle: "Relay Visual Guide", action: #selector(showGuide), keyEquivalent: "?").target = self
         NSApp.mainMenu = menu
         let definitions: [(String,String,NSColor)] = [("Claude","https://claude.ai/",.systemOrange),
             ("ChatGPT","https://chatgpt.com/",.systemGreen),("Grok","https://grok.com/",.systemPurple),

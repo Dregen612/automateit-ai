@@ -28,11 +28,29 @@ def user_identity():
     marker = root / "identity.sha1"
     with (root / "identity.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        security = "/usr/bin/security"
+        keychain = str(root / "Relay Signing.keychain-db")
+        service = "local.relay.embeddedworkspace.signing-keychain"
+        query = [security, "find-generic-password", "-s", service, "-a", "Relay", "-w"]
+        credential = subprocess.run(query, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=45)
+        if credential.returncode == 0:
+            secret = credential.stdout.strip()
+        elif credential.returncode == 44 and not marker.exists() and not Path(keychain).exists():
+            secret = secrets.token_urlsafe(48)
+            subprocess.run([security, "add-generic-password", "-s", service, "-a", "Relay", "-w", secret,
+                            "-T", security], check=True, timeout=45)
+        else:
+            raise ValueError("Relay could not access its existing signing credential. Unlock the login keychain and retry.")
+        if not Path(keychain).exists():
+            if marker.exists():
+                raise ValueError("The existing Relay signing keychain is missing.")
+            subprocess.run([security, "create-keychain", "-p", secret, keychain], check=True, timeout=45)
+        subprocess.run([security, "unlock-keychain", "-p", secret, keychain], check=True, timeout=45)
         if marker.exists():
             digest = marker.read_text().strip()
             if not re.fullmatch(r"[A-F0-9]{40}", digest):
                 raise ValueError("Relay’s saved signing identity is unreadable.")
-            return digest
+            return digest, keychain
         with tempfile.TemporaryDirectory(dir=root) as temp:
             path = Path(temp)
             name = "Relay Local " + str(uuid.uuid4())
@@ -47,21 +65,22 @@ def user_identity():
             subprocess.run(["/usr/bin/openssl", "pkcs12", "-export", "-inkey", "key.pem", "-in", "cert.pem",
                             "-keypbe", "PBE-SHA1-3DES", "-certpbe", "PBE-SHA1-3DES", "-macalg", "sha1",
                             "-out", "identity.p12", "-passout", "stdin"], cwd=path, input=password.encode(), check=True)
-            keychain = subprocess.check_output(["/usr/bin/security", "default-keychain", "-d", "user"], text=True).strip().strip('"')
             subprocess.run(["/usr/bin/security", "import", "identity.p12", "-k", keychain, "-P", password,
-                            "-x", "-T", "/usr/bin/codesign"], cwd=path, check=True)
+                            "-x", "-T", "/usr/bin/codesign"], cwd=path, check=True, timeout=45)
+            subprocess.run([security, "set-key-partition-list", "-S", "apple-tool:,apple:", "-s",
+                            "-k", secret, keychain], check=True, stdout=subprocess.DEVNULL, timeout=45)
             der = subprocess.check_output(["/usr/bin/openssl", "x509", "-in", "cert.pem", "-outform", "der"], cwd=path)
             digest = hashlib.sha1(der).hexdigest().upper()
             temp_marker = path / "fingerprint"
             temp_marker.write_text(digest)
             temp_marker.replace(marker)
-            return digest
+            return digest, keychain
 
 
 def sign_local(bundle):
-    digest = user_identity()
+    digest, keychain = user_identity()
     requirement = 'identifier "local.relay.embeddedworkspace" and certificate leaf = H"' + digest + '"'
-    subprocess.run(["/usr/bin/codesign", "--force", "--sign", digest, "--timestamp=none",
+    subprocess.run(["/usr/bin/codesign", "--force", "--keychain", keychain, "--sign", digest, "--timestamp=none",
                     "-r", "=designated => " + requirement, str(bundle)], check=True)
     subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "-R=" + requirement, str(bundle)], check=True)
 
