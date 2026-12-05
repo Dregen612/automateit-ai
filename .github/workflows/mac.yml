@@ -14,19 +14,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Upgrade existing Relay 17 and reopen
+      - name: Upgrade existing Relay 18 and reopen
         run: |
           set -euo pipefail
           mkdir -p /tmp/relay17 /tmp/relay-stage
-          git archive 1614faf | tar -x -C /tmp/relay17
+          git archive c1673a7 | tar -x -C /tmp/relay17
           bash /tmp/relay17/Install.command
           sleep 3
           pkill -x Relay || true
           zip -q /tmp/relay-upgrade.zip Info.plist Relay.swift Capture.js update.py
-          bundle="$HOME/Applications/Relay Workspace 17.app"
+          bundle="$HOME/Applications/Relay Workspace 18.app"
           python3 /tmp/relay17/update.py prepare /tmp/relay-upgrade.zip "$bundle" /tmp/relay-stage
           python3 /tmp/relay17/update.py activate "$bundle" /tmp/relay-stage
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$bundle/Contents/Info.plist")" = 18
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$bundle/Contents/Info.plist")" = 19
           codesign --verify --strict "$bundle"
           sleep 8
           pid=$(pgrep -x Relay)
@@ -52,7 +52,7 @@ jobs:
           /tmp/library-check
       - name: Check WebKit microphone API and voice permission declarations
         run: |
-          bundle="$HOME/Applications/Relay Workspace 17.app"
+          bundle="$HOME/Applications/Relay Workspace 18.app"
           test -n "$(/usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "$bundle/Contents/Info.plist")"
           test -n "$(/usr/libexec/PlistBuddy -c 'Print :NSSpeechRecognitionUsageDescription' "$bundle/Contents/Info.plist")"
           cp verify-mic.swift.fixture /tmp/voice-check.swift
@@ -74,7 +74,7 @@ jobs:
       - name: Package tested application
         run: |
           uname -m
-          ditto -c -k --sequesterRsrc --keepParent "$HOME/Applications/Relay Workspace 17.app" Relay-Mac.zip
+          ditto -c -k --sequesterRsrc --keepParent "$HOME/Applications/Relay Workspace 18.app" Relay-Mac.zip
       - uses: actions/upload-artifact@v4
         with:
           name: relay-${{ matrix.os }}

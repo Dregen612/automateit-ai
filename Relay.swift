@@ -867,6 +867,39 @@ final class CommandLauncher: NSButton {
 
 private final class MissionList: NSStackView { override var isFlipped: Bool { true } }
 
+struct ProjectBrief: Codable {
+    let id: UUID
+    let number: Int
+    let text: String
+    let date: Date
+    func message(project: String) -> String { "Project brief · " + project + " · v" + String(number) + "\n\n" + text }
+}
+
+extension MissionStore {
+    private func briefFolder(_ project: String?) -> URL {
+        let key = project.map { "project:" + $0 } ?? "unfiled"
+        let digest = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+        return directory.appendingPathComponent("Briefs").appendingPathComponent(digest)
+    }
+    func revisions(_ project: String?) throws -> [ProjectBrief] {
+        let folder = briefFolder(project)
+        guard FileManager.default.fileExists(atPath: folder.path) else { return [] }
+        return try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "json" }
+            .map { try JSONDecoder().decode(ProjectBrief.self, from: Data(contentsOf: $0)) }
+            .sorted { $0.date > $1.date }
+    }
+    func saveBrief(_ text: String, project: String?) throws {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let latest = try revisions(project).first
+        guard !clean.isEmpty, latest?.text != clean else { return }
+        let brief = ProjectBrief(id: UUID(), number: (latest?.number ?? 0) + 1, text: clean, date: Date())
+        let folder = briefFolder(project)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try JSONEncoder().encode(brief).write(to: folder.appendingPathComponent(brief.id.uuidString + ".json"), options: .atomic)
+    }
+}
+
 struct MissionAssignment: Codable {
     let id: UUID
     let project: String?
@@ -876,6 +909,7 @@ struct MissionAssignment: Codable {
     let destination: String?
     let date: Date
     var receipt: String
+    var briefID: UUID? = nil
 }
 
 struct MissionStore {
@@ -1658,6 +1692,69 @@ final class Hub: NSObject, NSApplicationDelegate {
     private lazy var missions = MissionStore(directory: libraryURL.deletingLastPathComponent().appendingPathComponent("Missions"))
     private var overlayMissions: [Int: MissionAssignment] = [:]
     private var boardWindow: NSWindow?
+    private let briefOnly = NSButton(checkboxWithTitle: "Send only the shared brief", target: nil, action: nil)
+    private var sharingRevision: ProjectBrief?
+    private func received(_ brief: ProjectBrief, pane: ChatPane) -> Bool {
+        boardCards.contains { item in
+            item.briefID == brief.id && item.project == currentProject && item.agent == pane.service.name &&
+            item.receipt.hasPrefix("Sent ·") && item.destination.map(pane.hasPinnedMissionURL) == true
+        }
+    }
+    private func renderBrief(in stack: NSStackView) throws {
+        let versions = try missions.revisions(currentProject)
+        let edit = NSButton(title: versions.isEmpty ? "Create shared brief" : "Edit brief", target: self, action: #selector(editBrief))
+        guard let latest = versions.first else { stack.addArrangedSubview(edit); return }
+        let title = NSTextField(labelWithString: "Shared brief · v" + String(latest.number))
+        title.font = .systemFont(ofSize: 17, weight: .semibold)
+        stack.addArrangedSubview(title)
+        let preview = NSTextField(wrappingLabelWithString: String(latest.text.prefix(420)))
+        stack.addArrangedSubview(preview)
+        preview.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36).isActive = true
+        let actions = NSStackView(views: [edit, NSButton(title: "Catch up agents…", target: self, action: #selector(catchUpAgents))])
+        if versions.count > 1 { actions.addArrangedSubview(NSButton(title: "Revision history…", target: self, action: #selector(briefHistory))) }
+        stack.addArrangedSubview(actions)
+        for pane in panes {
+            let rows = boardCards.filter { $0.agent == pane.service.name && $0.briefID == latest.id }
+            let status = received(latest, pane: pane) ? "Current · confirmed in pinned chat" :
+                (rows.first(where: { $0.destination == pane.projectURL.absoluteString || ($0.destination == nil && pane.isDesktop) })?.receipt ?? "Latest brief not confirmed here")
+            let label = NSTextField(wrappingLabelWithString: pane.service.name + "   " + status)
+            stack.addArrangedSubview(label)
+            label.widthAnchor.constraint(equalTo: preview.widthAnchor).isActive = true
+        }
+    }
+    @objc private func editBrief() {
+        do {
+            let old = try missions.revisions(currentProject).first
+            guard let text = review("Shared brief · " + projectLabel, text: old?.text ?? "Goal\n\nDecisions\n\nNext steps\n", confirm: "Save locally", editable: true) else { return }
+            try missions.saveBrief(text, project: currentProject)
+            renderBoard()
+        } catch { NSApp.presentError(error) }
+    }
+    @objc private func briefHistory() {
+        do {
+            let versions = try missions.revisions(currentProject)
+            guard let i = choose("Brief revision", versions.map { "v" + String($0.number) + " · " + DateFormatter.localizedString(from: $0.date, dateStyle: .short, timeStyle: .short) }) else { return }
+            _ = review("Shared brief · v" + String(versions[i].number), text: versions[i].text, confirm: "Done")
+        } catch { NSApp.presentError(error) }
+    }
+    @objc private func catchUpAgents() {
+        guard !sending else { return }
+        do {
+            guard let brief = try missions.revisions(currentProject).first else { return }
+            boardCards = try missions.cards(project: currentProject)
+            boardCommand()
+            guard commandCard != nil else { return }
+            sharingRevision = brief
+            briefOnly.isHidden = false
+            briefOnly.title = "Send only shared brief v" + String(brief.number) + " (keep task draft)"
+            briefOnly.state = .on
+            for (i, pane) in panes.enumerated() {
+                agentChecks[i].state = pane.service.url.host != "web.telegram.org" && !pane.isDesktop && !received(brief, pane: pane) ? .on : .off
+            }
+            refreshCommand()
+        } catch { NSApp.presentError(error) }
+    }
+
     private var boardCards: [MissionAssignment] = []
     private func recordMission(_ item: MissionAssignment) {
         do {
@@ -1696,7 +1793,7 @@ final class Hub: NSObject, NSApplicationDelegate {
             stack.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
             stack.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor)])
         stack.addArrangedSubview(NSButton(title: "Open Command card", target: self, action: #selector(boardCommand)))
-        do { boardCards = try missions.cards(project: currentProject) }
+        do { boardCards = try missions.cards(project: currentProject); try renderBrief(in: stack) }
         catch {
             boardCards = []
             stack.addArrangedSubview(NSTextField(wrappingLabelWithString: error.localizedDescription))
@@ -1814,6 +1911,8 @@ final class Hub: NSObject, NSApplicationDelegate {
             if let prior = commandProject {
                 commandDrafts[prior] = (taskEditor.string, assignments.map { $0.stringValue }, agentChecks.map { $0.state == .on })
             }
+            sharingRevision = nil
+            briefOnly.state = .off
             taskEditor.string = savedDraft?.0 ?? ""
             deliveryLabels.removeAll()
             recoveryButtons.removeAll()
@@ -1835,6 +1934,10 @@ final class Hub: NSObject, NSApplicationDelegate {
         stack.addArrangedSubview(editorBox)
         editorBox.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         editorBox.heightAnchor.constraint(equalToConstant: 65).isActive = true
+        briefOnly.target = self
+        briefOnly.action = #selector(refreshCommand)
+        briefOnly.isHidden = sharingRevision == nil
+        stack.addArrangedSubview(briefOnly)
         let agents = NSTextField(labelWithString: "Agents and individual instructions")
         agents.font = .systemFont(ofSize: 13, weight: .semibold)
         stack.addArrangedSubview(agents)
@@ -1892,9 +1995,14 @@ final class Hub: NSObject, NSApplicationDelegate {
     }
     @objc private func refreshCommand() {
         let selected = agentChecks.indices.filter { agentChecks[$0].state == .on }
-        for i in agentChecks.indices { assignments[i].isEnabled = agentChecks[i].state == .on }
+        for i in agentChecks.indices { assignments[i].isEnabled = agentChecks[i].state == .on && briefOnly.state != .on }
         dispatchButton.title = selected.isEmpty ? "Assign task" : "Assign to " + selected.map { panes[$0].service.name }.joined(separator: ", ")
         dispatchButton.isEnabled = !selected.isEmpty && !sending
+        if briefOnly.state == .on, let brief = sharingRevision {
+            dispatchButton.title = "Share brief v" + String(brief.number) + " with " + selected.map { panes[$0].service.name }.joined(separator: ", ")
+            commandStatus.stringValue = "Only the saved brief goes to the selected agents."
+            return
+        }
         commandStatus.stringValue = selected.contains(where: { panes[$0].isDesktop }) ? "Desktop tasks use copy and paste. Web tasks go to the open chat." : "Each selected web chat receives the task and its own instruction."
     }
     @objc private func closeCommandCard() {
@@ -1914,7 +2022,16 @@ final class Hub: NSObject, NSApplicationDelegate {
         }
     }
     @objc private func dispatchCommand() {
-        let task = taskEditor.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        let brief = briefOnly.state == .on ? sharingRevision : nil
+        if let brief {
+            do {
+                guard try missions.revisions(currentProject).first?.id == brief.id else {
+                    commandStatus.stringValue = "Brief changed. Reopen Mission Board → Catch up agents."
+                    return
+                }
+            } catch { NSApp.presentError(error); return }
+        }
+        let task = brief?.message(project: projectLabel) ?? taskEditor.string.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !task.isEmpty else {
             commandStatus.stringValue = "Write a task above before assigning it."
             window.makeFirstResponder(taskEditor)
@@ -1924,15 +2041,15 @@ final class Hub: NSObject, NSApplicationDelegate {
         guard !sending, !selected.isEmpty else { return }
         let project = projectLabel
         let jobs = selected.map { i -> (Int, String, String, Bool) in
-            let role = assignments[i].stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let role = brief == nil ? assignments[i].stringValue.trimmingCharacters(in: .whitespacesAndNewlines) : ""
             return (i, panes[i].projectURL.absoluteString, role.isEmpty ? task : task + "\n\nYour assignment: " + role, panes[i].isDesktop)
         }
         var batch: [Int: MissionAssignment] = [:]
         for (i, url, _, desktop) in jobs {
             let item = MissionAssignment(id: UUID(), project: currentProject, task: task,
-                instruction: assignments[i].stringValue, agent: panes[i].service.name,
+                instruction: brief == nil ? assignments[i].stringValue : "", agent: panes[i].service.name,
                 destination: desktop || !panes[i].hasPinnedMissionURL(url) ? nil : url,
-                date: Date(), receipt: "No delivery receipt")
+                date: Date(), receipt: "No delivery receipt", briefID: brief?.id)
             batch[i] = item
             overlayMissions[i] = item
             recordMission(item)

@@ -145,6 +145,33 @@ extension Hub {
         precondition(missionTarget(verified) == nil)
         boardCommand()
         precondition(commandCard != nil && taskEditor.string == "desktop")
+        try missions.saveBrief("Launch on Friday", project: currentProject)
+        try missions.saveBrief("Launch on Friday", project: currentProject)
+        let versions = try missions.revisions(currentProject)
+        precondition(versions.count == 1)
+        let unrelated = try missions.revisions("Other")
+        precondition(unrelated.isEmpty)
+        try await load("delay")
+        UserDefaults.standard.set(URL(string:address)!, forKey:"start.chatgpt.com")
+        catchUpAgents()
+        precondition(briefOnly.state == .on && agentChecks[3].state == .off && taskEditor.string == "desktop")
+        agentChecks[2].state = .off
+        refreshCommand()
+        dispatchButton.performClick(nil)
+        for _ in 0..<160 where sending { try await Task.sleep(nanoseconds:100_000_000) }
+        let posted = try await cash.browser.evaluateJavaScript("document.querySelector('main').innerText") as! String
+        precondition(posted == versions[0].message(project: projectLabel), "Shared brief text: " + posted)
+        catchUpAgents()
+        precondition(received(versions[0], pane:cash) && agentChecks[1].state == .off)
+        try missions.saveBrief("Launch on Monday", project: currentProject)
+        agentChecks[1].state = .on
+        refreshCommand()
+        dispatchButton.performClick(nil)
+        let afterEdit = try await clicks()
+        precondition(afterEdit == 1 && commandStatus.stringValue.hasPrefix("Brief changed"))
+        catchUpAgents()
+        precondition(agentChecks[1].state == .on && sharingRevision?.number == 2 && taskEditor.string == "desktop")
+
 
     }
 }
