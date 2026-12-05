@@ -86,6 +86,54 @@ struct Service {
 
 // A capture is attached to a single WindowServer ID. Rendering and input are separate:
 // WindowServer owns the original window and routes keyboard and pointer input to it.
+@available(macOS 14.0, *)
+@MainActor
+final class RelayWindowPicker: NSObject, SCContentSharingPickerObserver {
+    static let shared = RelayWindowPicker()
+    private let picker = SCContentSharingPicker.shared
+    private var pending: CheckedContinuation<SCContentFilter?, Error>?
+    private override init() {
+        super.init()
+        var configuration = SCContentSharingPickerConfiguration()
+        configuration.allowedPickerModes = [.singleWindow]
+        configuration.allowsChangingSelectedContent = false
+        if let id = Bundle.main.bundleIdentifier { configuration.excludedBundleIDs = [id] }
+        picker.defaultConfiguration = configuration
+        picker.add(self)
+    }
+    func selectWindow() async throws -> SCContentFilter? {
+        guard pending == nil else { return nil }
+        return try await withCheckedThrowingContinuation { continuation in
+            pending = continuation
+            picker.isActive = true
+            picker.present()
+        }
+    }
+    nonisolated func contentSharingPicker(_ picker: SCContentSharingPicker, didUpdateWith filter: SCContentFilter, for stream: SCStream?) {
+        guard stream == nil else { return }
+        Task { @MainActor in
+            let continuation = pending
+            pending = nil
+            continuation?.resume(returning: filter)
+        }
+    }
+    nonisolated func contentSharingPicker(_ picker: SCContentSharingPicker, didCancelFor stream: SCStream?) {
+        guard stream == nil else { return }
+        Task { @MainActor in
+            let continuation = pending
+            pending = nil
+            continuation?.resume(returning: nil)
+        }
+    }
+    nonisolated func contentSharingPickerStartDidFailWithError(_ error: Error) {
+        Task { @MainActor in
+            let continuation = pending
+            pending = nil
+            continuation?.resume(throwing: error)
+        }
+    }
+}
+
 final class WindowVideo: NSView {
     let display = AVSampleBufferDisplayLayer()
     var onOpen: (() -> Void)?
@@ -110,18 +158,31 @@ final class WindowVideo: NSView {
 
 @MainActor
 final class DesktopCapture: NSObject, SCStreamOutput, SCStreamDelegate {
-    let target: SCWindow
+    let target: SCWindow?
+    let filter: SCContentFilter
+    let size: CGSize
     let view = WindowVideo(frame: .zero)
     var stream: SCStream?
     var stopped: (() -> Void)?
 
-    init(_ target: SCWindow) { self.target = target; super.init() }
+    init(_ target: SCWindow) {
+        self.target = target
+        filter = SCContentFilter(desktopIndependentWindow: target)
+        size = target.frame.size
+        super.init()
+    }
+    @available(macOS 14.0, *)
+    init(selection: SCContentFilter) {
+        filter = selection
+        size = selection.contentRect.size
+        if #available(macOS 15.2, *) { target = selection.includedWindows.first } else { target = nil }
+        super.init()
+    }
     @MainActor func start() async throws {
-        let filter = SCContentFilter(desktopIndependentWindow: target)
         let config = SCStreamConfiguration()
-        let scale = min(2, 1440 / max(1, target.frame.width))
-        config.width = max(2, Int(target.frame.width * scale) / 2 * 2)
-        config.height = max(2, Int(target.frame.height * scale) / 2 * 2)
+        let scale = min(2, 1440 / max(1, size.width))
+        config.width = max(2, Int(size.width * scale) / 2 * 2)
+        config.height = max(2, Int(size.height * scale) / 2 * 2)
         config.minimumFrameInterval = CMTime(value: 1, timescale: 12)
         config.queueDepth = 3
         config.showsCursor = false
@@ -250,29 +311,35 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         desktopChange = change
         Task { @MainActor in
             do {
-                let available = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-                guard desktopChange == change else { return }
-                let choices = available.windows.filter {
-                    $0.windowLayer == 0 && $0.owningApplication != nil &&
-                    $0.owningApplication?.processID != ProcessInfo.processInfo.processIdentifier &&
-                    !($0.title ?? "").isEmpty && $0.frame.width > 1 && $0.frame.height > 1
-                }.sorted { ($0.owningApplication!.applicationName, $0.title ?? "") < ($1.owningApplication!.applicationName, $1.title ?? "") }
-                guard !choices.isEmpty else {
-                    showDesktopMessage("Open a desktop window first", "Open the app on this desktop, then try again.")
-                    return
+                let incoming: DesktopCapture
+                if #available(macOS 14.0, *) {
+                    guard let selection = try await RelayWindowPicker.shared.selectWindow(), desktopChange == change else { return }
+                    incoming = DesktopCapture(selection: selection)
+                } else {
+                    let available = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+                    guard desktopChange == change else { return }
+                    let choices = available.windows.filter {
+                        $0.windowLayer == 0 && $0.owningApplication != nil &&
+                        $0.owningApplication?.processID != ProcessInfo.processInfo.processIdentifier &&
+                        !($0.title ?? "").isEmpty && $0.frame.width > 1 && $0.frame.height > 1
+                    }.sorted { ($0.owningApplication!.applicationName, $0.title ?? "") < ($1.owningApplication!.applicationName, $1.title ?? "") }
+                    guard !choices.isEmpty else {
+                        showDesktopMessage("Open a desktop window first", "Open the app on this desktop, then try again.")
+                        return
+                    }
+                    let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 460, height: 28))
+                    for (i, choice) in choices.enumerated() {
+                        popup.addItem(withTitle: "\(i + 1). " + choice.owningApplication!.applicationName + " — " + (choice.title ?? ""))
+                    }
+                    let alert = NSAlert()
+                    alert.messageText = "Add a desktop window to " + service.name
+                    alert.informativeText = "Relay shows a live view. Click it to type in the original window."
+                    alert.accessoryView = popup
+                    alert.addButton(withTitle: "Add window")
+                    alert.addButton(withTitle: "Cancel")
+                    guard alert.runModal() == .alertFirstButtonReturn, choices.indices.contains(popup.indexOfSelectedItem) else { return }
+                    incoming = DesktopCapture(choices[popup.indexOfSelectedItem])
                 }
-                let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 460, height: 28))
-                for (i, choice) in choices.enumerated() {
-                    popup.addItem(withTitle: "\(i + 1). " + choice.owningApplication!.applicationName + " — " + (choice.title ?? ""))
-                }
-                let alert = NSAlert()
-                alert.messageText = "Add a desktop window to " + service.name
-                alert.informativeText = "Relay shows a live view. Click it to type in the original window."
-                alert.accessoryView = popup
-                alert.addButton(withTitle: "Add window")
-                alert.addButton(withTitle: "Cancel")
-                guard alert.runModal() == .alertFirstButtonReturn, choices.indices.contains(popup.indexOfSelectedItem) else { return }
-                let incoming = DesktopCapture(choices[popup.indexOfSelectedItem])
                 try await incoming.start()
                 guard desktopChange == change else { incoming.stop(); return }
                 capture?.stop()
@@ -291,6 +358,10 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
                 }
                 updateAddress()
             } catch {
+                if #available(macOS 14.0, *) {
+                    showDesktopMessage("Relay couldn’t share the selected window", error.localizedDescription + "\nOpen the window on this desktop and choose it again.")
+                    return
+                }
                 showDesktopMessage("Relay couldn’t show the window", error.localizedDescription + "\nAllow Relay under System Settings → Privacy & Security → Screen Recording (or Screen & System Audio Recording), then reopen Relay if requested.")
             }
         }
@@ -303,7 +374,10 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         updateAddress()
     }
     @objc func workInDesktop() {
-        guard let target = capture?.target, let owner = target.owningApplication else { return }
+        guard let target = capture?.target, let owner = target.owningApplication else {
+            if isDesktop { showDesktopMessage("Work in the original app", "Press ⌘Tab to switch to the desktop app. Its live view stays here.") }
+            return
+        }
         let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         guard AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary) else {
             address.stringValue = "Allow Accessibility to work in this window"
@@ -365,7 +439,7 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         UserDefaults.standard.set(url, forKey: startKey)
         address.stringValue = "Start page saved"
     }
-    private func updateAddress() { address.stringValue = capture?.target.owningApplication.map { "Live · " + $0.applicationName } ?? active.url?.host ?? service.url.host ?? "" }
+    private func updateAddress() { address.stringValue = isDesktop ? "Live · " + (desktopSource ?? "Shared window") : (active.url?.host ?? service.url.host ?? "") }
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { updateAddress() }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { updateAddress() }
     private func failed(_ error: Error, in view: WKWebView) {
@@ -439,7 +513,7 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
             apply(quote)
         }
     }
-    var desktopSource: String? { capture?.target.owningApplication?.applicationName }
+    var desktopSource: String? { capture?.target?.owningApplication?.applicationName }
     var onPin: ((String) -> Void)?
     @objc func pinToBoard() {
         guard isDesktop else {
@@ -1241,19 +1315,6 @@ final class Hub: NSObject, NSApplicationDelegate {
         if let data = Bundle.main.object(forInfoDictionaryKey: "RelayIconData") as? Data,
            let icon = NSImage(data: data) {
             NSApp.applicationIconImage = icon
-        }
-        if let helper = Bundle.main.url(forResource: "update", withExtension: "py") {
-            let migration = Process()
-            migration.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-            migration.arguments = [helper.path, "migrate-identity", Bundle.main.bundlePath]
-            do {
-                try migration.run()
-                migration.waitUntilExit()
-                if migration.terminationStatus == 42 { NSApp.terminate(nil); return }
-                if migration.terminationStatus != 0 {
-                    notice("Relay couldn’t save its permission identity", "Unlock your login keychain, then reopen Relay to retry. macOS may ask for recording access again until this succeeds.")
-                }
-            } catch { NSApp.presentError(error) }
         }
         let menu = NSMenu()
         for title in ["Relay", "Edit"] {
