@@ -1715,6 +1715,10 @@ final class Hub: NSObject, NSApplicationDelegate {
                     continue
                 }
                 manualTasks[i] = nil
+                if let name = currentProject, let saved = projects[name]?[pane.service.storageKey], saved != url {
+                    showDelivery(i, "Blocked · open the conversation saved for this project.")
+                    continue
+                }
                 showDelivery(i, "Checking the pinned thread…")
                 let result: String
                 do { result = try await pane.submit(instruction, expected: url, command: true) }
