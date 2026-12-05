@@ -796,6 +796,9 @@ final class CommandLauncher: NSButton {
         super.init(frame: frame)
         wantsLayer = true
         isBordered = false
+        setButtonType(.momentaryPushIn)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel("Command card")
         focusRingType = .exterior
         setAccessibilityHelp("Command K opens or hides the task card.")
         orbit.bounds = CGRect(x: 0, y: 0, width: 26, height: 26)

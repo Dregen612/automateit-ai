@@ -53,7 +53,8 @@ extension Hub {
         let root = window.contentView!
         root.layoutSubtreeIfNeeded()
         precondition(commandLauncher.superview === root && !(commandLauncher.superview is NSStackView))
-        precondition(grid.frame.contains(commandLauncher.frame) && commandLauncher.accessibilityRole() == .button)
+        precondition(grid.frame.contains(commandLauncher.frame), "Grid \(grid.frame), launcher \(commandLauncher.frame)")
+        precondition(commandLauncher.accessibilityRole() == .button, "AX role \(String(describing: commandLauncher.accessibilityRole()))")
         commandLauncher.verifyMotionSettings()
         precondition(commandLauncher.acceptsFirstResponder && commandLauncher.accessibilityHelp()?.contains("Command K") == true)
         let beforeGrid = grid.frame
