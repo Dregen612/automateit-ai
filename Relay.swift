@@ -1492,6 +1492,168 @@ final class Hub: NSObject, NSApplicationDelegate {
             if NSPasteboard.general.writeObjects([image]) { window.subtitle = "Grid image copied · paste into a chat to share" }
         }
     }
+    private var commandSheet: NSPanel?
+    private let taskEditor = NSTextView()
+    private var agentChecks: [NSButton] = []
+    private var assignments: [NSTextField] = []
+    private var commandProject: String?
+    private let dispatchButton = NSButton()
+    private let commandStatus = NSTextField(labelWithString: "")
+
+    @objc func openCommandCard() {
+        guard !sending, window.attachedSheet == nil, commandSheet == nil else { return }
+        let sheet = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 580, height: 468),
+                            styleMask: [.titled], backing: .buffered, defer: false)
+        sheet.title = "Command card"
+        commandSheet = sheet
+        let background = NSVisualEffectView()
+        background.material = .popover
+        background.state = .active
+        sheet.contentView = background
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 9
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        background.addSubview(stack)
+        NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: background.leadingAnchor, constant: 24),
+            stack.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -24),
+            stack.topAnchor.constraint(equalTo: background.topAnchor, constant: 18)])
+        let heading = NSTextField(labelWithString: "Assign a task")
+        heading.font = .systemFont(ofSize: 26, weight: .bold)
+        let project = NSTextField(labelWithString: projectLabel)
+        project.textColor = .secondaryLabelColor
+        stack.addArrangedSubview(NSStackView(views: [heading, project]))
+        if commandProject != projectLabel {
+            taskEditor.string = ""
+            agentChecks.removeAll()
+            assignments.removeAll()
+            commandProject = projectLabel
+        }
+        let editorBox = NSScrollView()
+        editorBox.borderType = .bezelBorder
+        editorBox.hasVerticalScroller = true
+        taskEditor.isRichText = false
+        taskEditor.font = .systemFont(ofSize: 15)
+        taskEditor.textContainerInset = NSSize(width: 8, height: 8)
+        taskEditor.setAccessibilityLabel("Task instructions")
+        editorBox.documentView = taskEditor
+        taskEditor.autoresizingMask = [.width]
+        taskEditor.textContainer?.widthTracksTextView = true
+        stack.addArrangedSubview(editorBox)
+        editorBox.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        editorBox.heightAnchor.constraint(equalToConstant: 84).isActive = true
+        let agents = NSTextField(labelWithString: "Agents and individual instructions")
+        agents.font = .systemFont(ofSize: 13, weight: .semibold)
+        stack.addArrangedSubview(agents)
+        for (i, pane) in panes.enumerated() {
+            if i == agentChecks.count {
+                let check = NSButton(checkboxWithTitle: pane.service.name, target: self, action: #selector(refreshCommand))
+                check.state = .off
+                check.contentTintColor = pane.service.color
+                agentChecks.append(check)
+                let role = NSTextField()
+                role.placeholderString = "Optional instruction"
+                role.setAccessibilityLabel("Instruction for " + pane.service.name)
+                assignments.append(role)
+            }
+            let check = agentChecks[i], role = assignments[i]
+            let row = NSStackView(views: [check, role])
+            stack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            if !check.constraints.contains(where: { $0.firstAttribute == .width }) {
+                check.widthAnchor.constraint(equalToConstant: 110).isActive = true
+            }
+        }
+        let tools = NSStackView()
+        for (i, name) in ["Answer board", "Live context", "Save checkpoint"].enumerated() {
+            let button = NSButton(title: name, target: self, action: #selector(commandTool(_:)))
+            button.tag = i
+            tools.addArrangedSubview(button)
+        }
+        stack.addArrangedSubview(tools)
+        commandStatus.textColor = .secondaryLabelColor
+        stack.addArrangedSubview(commandStatus)
+        dispatchButton.target = self
+        dispatchButton.action = #selector(dispatchCommand)
+        dispatchButton.bezelStyle = .rounded
+        dispatchButton.bezelColor = .systemIndigo
+        dispatchButton.keyEquivalent = "\r"
+        dispatchButton.keyEquivalentModifierMask = [.command]
+        let close = NSButton(title: "Close", target: self, action: #selector(closeCommandCard))
+        close.keyEquivalent = "\u{1b}"
+        stack.addArrangedSubview(NSStackView(views: [dispatchButton, close]))
+        refreshCommand()
+        window.beginSheet(sheet)
+        sheet.makeFirstResponder(taskEditor)
+    }
+    @objc private func refreshCommand() {
+        let selected = agentChecks.indices.filter { agentChecks[$0].state == .on }
+        for i in agentChecks.indices { assignments[i].isEnabled = agentChecks[i].state == .on }
+        dispatchButton.title = selected.isEmpty ? "Assign task" : "Assign to " + selected.map { panes[$0].service.name }.joined(separator: ", ")
+        dispatchButton.isEnabled = !selected.isEmpty && !sending
+        commandStatus.stringValue = selected.contains(where: { panes[$0].isDesktop }) ? "Desktop tasks use copy and paste. Web tasks go to the open chat." : "Each selected web chat receives the task and its own instruction."
+    }
+    @objc private func closeCommandCard() {
+        guard let sheet = commandSheet else { return }
+        window.endSheet(sheet)
+        sheet.orderOut(nil)
+        commandSheet = nil
+    }
+    @objc private func commandTool(_ button: NSButton) {
+        closeCommandCard()
+        switch button.tag {
+        case 0: answerBoard()
+        case 1: configureLive()
+        default: saveCheckpoint()
+        }
+    }
+    @objc private func dispatchCommand() {
+        let task = taskEditor.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !task.isEmpty else {
+            commandStatus.stringValue = "Write a task above before assigning it."
+            commandSheet?.makeFirstResponder(taskEditor)
+            return
+        }
+        let jobs = agentChecks.indices.filter { agentChecks[$0].state == .on }.map { i -> (ChatPane, String, String, Bool) in
+            let role = assignments[i].stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let instruction = role.isEmpty ? task : task + "\n\nYour assignment: " + role
+            return (panes[i], panes[i].projectURL.absoluteString, instruction, panes[i].isDesktop)
+        }
+        guard !sending, !jobs.isEmpty else { return }
+        sending = true
+        closeCommandCard()
+        Task { @MainActor in
+            defer { sending = false }
+            var receipts: [String] = []
+            for (pane, url, instruction, desktop) in jobs {
+                let name = pane.service.name
+                if desktop {
+                    let alert = NSAlert()
+                    alert.messageText = "Task for " + name
+                    alert.informativeText = instruction
+                    alert.addButton(withTitle: "Copy and focus")
+                    alert.addButton(withTitle: "Skip")
+                    guard pane.isDesktop, alert.runModal() == .alertFirstButtonReturn else {
+                        receipts.append(name + " · Skipped"); continue
+                    }
+                    NSPasteboard.general.clearContents()
+                    guard NSPasteboard.general.setString(instruction, forType: .string) else {
+                        receipts.append(name + " · Clipboard unavailable"); continue
+                    }
+                    pane.focus()
+                    notice("Finish the handoff to " + name, "Paste and send in the desktop app, then return to Relay to continue.")
+                    receipts.append(name + " · Copied for manual delivery")
+                } else {
+                    do { receipts.append(name + " · " + (try await pane.submit(instruction, expected: url))) }
+                    catch { receipts.append(name + " · Couldn’t access the composer.") }
+                }
+            }
+            notice("Task delivery", receipts.joined(separator: "\n"))
+            refreshCommand()
+        }
+    }
+
     @objc func workflowMenu() {
         let menu = NSMenu()
         let items: [(String, Selector)] = [
@@ -1885,6 +2047,8 @@ final class Hub: NSObject, NSApplicationDelegate {
             menu.addItem(item)
             item.submenu = NSMenu(title: title)
         }
+        let commandItem = menu.items[0].submenu?.addItem(withTitle: "Command card…", action: #selector(openCommandCard), keyEquivalent: "k")
+        commandItem?.target = self
         let updateItem = menu.items[0].submenu?.addItem(withTitle: "Update Relay", action: #selector(installUpdate), keyEquivalent: "")
         updateItem?.target = self
         menu.items[0].submenu?.addItem(.separator())
@@ -1962,7 +2126,9 @@ final class Hub: NSObject, NSApplicationDelegate {
         liveButton.bezelStyle = .rounded
         liveButton.target = self
         liveButton.action = #selector(configureLive)
-        let bar = NSStackView(views: [projectButton, workflowButton, liveButton, observe, draft, mic, next, update])
+        let command = NSButton(title: "Command", target: self, action: #selector(openCommandCard))
+        command.toolTip = "Assign tasks and open tools (⌘K)"
+        let bar = NSStackView(views: [command, projectButton, workflowButton, liveButton, observe, draft, mic, next, update])
         for v in [grid, bar] {
             v.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(v)
