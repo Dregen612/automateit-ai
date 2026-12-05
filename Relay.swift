@@ -1562,6 +1562,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var followingCash = false
     private var cashCursor: String?
+    private var stableCashTurns: [[String: String]] = []
     @objc private func followCash() {
         if liveID != nil { configureLive(); return }
         let source = panes[1]
@@ -1620,13 +1621,15 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 window.subtitle = liveReport
                 return
             }
-            guard cursor != lastID else { return }
+            guard cursor != lastID else { stableCashTurns = []; return }
             guard let prior = turns.lastIndex(where: { $0["id"] == cursor }) else {
                 stopLiveContext()
                 window.subtitle = "Follow paused because the conversation history changed. Restart from the visible turn."
                 return
             }
-            let fresh = turns.suffix(from: turns.index(after: prior))
+            let fresh = Array(turns.suffix(from: turns.index(after: prior)))
+            guard fresh == stableCashTurns else { stableCashTurns = fresh; return }
+            stableCashTurns = []
             let texts = fresh.compactMap { $0["text"] }
             guard texts.count == fresh.count, texts.allSatisfy({ !$0.isEmpty }) else { return }
             let message = "[Relay · CA$H user transcript]\n\n" + texts.joined(separator: "\n\n") + "\n\n[End transcript]"
@@ -1647,7 +1650,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func stopLiveContext() {
-        followingCash = false; cashCursor = nil
+        followingCash = false; cashCursor = nil; stableCashTurns = []
         liveID = nil
         for i in liveRecipients.keys { panes[i].setLiveToken("") }
         liveTimer?.invalidate()
@@ -1873,7 +1876,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for pane in panes {
             let rows = boardCards.filter { $0.agent == pane.service.name && $0.briefID == latest.id }
             let status = received(latest, pane: pane) ? "Current · confirmed in pinned chat" :
-                (rows.first(where: { $0.destination == pane.projectURL.absoluteString || ($0.destination == nil && pane.isDesktop) })?.receipt ?? "Latest brief not confirmed here")
+                (rows.first(where: { $0.destination.map(pane.hasPinnedMissionURL) == true || ($0.destination == nil && !$0.receipt.hasPrefix("Sent ·")) })?.receipt ?? "Latest brief not confirmed here")
             let label = NSTextField(wrappingLabelWithString: pane.service.name + "   " + status)
             stack.addArrangedSubview(label)
             label.widthAnchor.constraint(equalTo: preview.widthAnchor).isActive = true
