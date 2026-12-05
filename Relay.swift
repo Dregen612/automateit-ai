@@ -458,7 +458,8 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         let matches = !isDesktop && webView === active && type == .microphone &&
             origin.protocol == "https" && origin.host == service.url.host &&
             frame.securityOrigin.protocol == origin.protocol && frame.securityOrigin.host == origin.host &&
-            frame.securityOrigin.port == origin.port && webView.url?.host == origin.host
+            frame.securityOrigin.port == origin.port && [0, 443].contains(origin.port) &&
+            webView.url?.scheme == "https" && webView.url?.host == origin.host
         decisionHandler(matches ? .prompt : .deny)
     }
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { updateAddress() }
@@ -992,13 +993,16 @@ final class Hub: NSObject, NSApplicationDelegate {
             speechRequest = request
             speechRecognizer = recognizer
             voiceEngine = engine
-            input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in request.append(buffer) }
-            speechTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            input.installTap(onBus: 0, bufferSize: 1024, format: format) { @Sendable buffer, _ in request.append(buffer) }
+            speechTask = recognizer.recognitionTask(with: request) { @Sendable [weak self] result, error in
+                let text = result?.bestTranscription.formattedString
+                let final = result?.isFinal == true
+                let detail = error?.localizedDescription
                 DispatchQueue.main.async {
                     guard let self, self.dictationID == id else { return }
-                    if let result { self.transcript = result.bestTranscription.formattedString }
-                    if result?.isFinal == true || error != nil {
-                        let problem = self.finishingVoice && !self.transcript.isEmpty ? nil : error?.localizedDescription
+                    if let text { self.transcript = text }
+                    if final || detail != nil {
+                        let problem = self.finishingVoice && !self.transcript.isEmpty ? nil : detail
                         self.finishVoice(id, problem: problem)
                     } else if !self.transcript.isEmpty {
                         self.window.subtitle = "Listening · " + String(self.transcript.suffix(80))

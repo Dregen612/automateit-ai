@@ -1,0 +1,23 @@
+import Cocoa
+import WebKit
+let app = NSApplication.shared
+final class Probe: NSObject, WKNavigationDelegate {
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        webView.evaluateJavaScript("typeof navigator.mediaDevices?.getUserMedia === 'function'") { result, error in
+            guard error == nil, result as? Bool == true else { fatalError("WebKit microphone API unavailable") }
+            print("Verified WebKit exposes getUserMedia in a secure context.")
+            exit(0)
+        }
+    }
+}
+let window = NSWindow(contentRect: NSRect(x:0,y:0,width:300,height:200), styleMask:[.titled],backing:.buffered,defer:false)
+let web = WKWebView(frame:.zero)
+let probe = Probe()
+web.navigationDelegate = probe
+window.contentView = web
+window.makeKeyAndOrderFront(nil)
+let url = FileManager.default.temporaryDirectory.appendingPathComponent("relay-microphone-check.html")
+try "<html><title>Microphone API check</title></html>".write(to:url,atomically:true,encoding:.utf8)
+web.loadFileURL(url, allowingReadAccessTo:url)
+DispatchQueue.main.asyncAfter(deadline:.now()+30) { fatalError("WebKit probe timed out") }
+app.run()

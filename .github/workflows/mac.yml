@@ -37,6 +37,13 @@ jobs:
           cat verify-library.swift.fixture /dev/null > /tmp/main.swift
           swiftc -swift-version 5 /tmp/library-types.swift /tmp/main.swift -o /tmp/library-check
           /tmp/library-check
+      - name: Check WebKit microphone API and voice permission declarations
+        run: |
+          bundle="$HOME/Applications/Relay Workspace 13.app"
+          test -n "$(/usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "$bundle/Contents/Info.plist")"
+          test -n "$(/usr/libexec/PlistBuddy -c 'Print :NSSpeechRecognitionUsageDescription' "$bundle/Contents/Info.plist")"
+          cp verify-mic.swift.fixture /tmp/voice-check.swift
+          swift /tmp/voice-check.swift
       - name: Package tested application
         run: |
           uname -m
