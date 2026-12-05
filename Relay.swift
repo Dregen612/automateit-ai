@@ -800,6 +800,7 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         const results = [];
         for (const el of document.querySelectorAll('.Message:not(.own) .text-content, .bubble:not(.is-out) .message')) {
             if (el.closest('.reply,.reply-markup,.quoted-text,form,[contenteditable=true]')) continue;
+            if (!(el.textContent || '').includes(id)) continue;
             const body = el.cloneNode(true);
             body.querySelectorAll('.reply,.reply-markup,.quoted-text,.time,.message-time,.MessageMeta,.sending-status').forEach(node => node.remove());
             // Render the copy so innerText preserves Telegram's paragraph and line breaks.

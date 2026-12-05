@@ -259,7 +259,8 @@ extension Hub {
         let plainID = UUID()
         let marker = "[Relay " + plainID.uuidString + "]"
         let html = "<div class='Message'><div class='text-content'><span>" + marker + "</span><br>Doing well!<span class='time'>10:30</span></div></div>"
-        try await ivy.browser.callAsyncJavaScript("document.body.insertAdjacentHTML('beforeend', html)", arguments: ["html":html], in: nil, contentWorld: .page)
+        let encodedHTML = String(decoding: try JSONEncoder().encode(html), as: UTF8.self)
+        _ = try await ivy.browser.evaluateJavaScript("document.body.insertAdjacentHTML('beforeend', " + encodedHTML + ")")
         let candidates = try await ivy.ivyReplies(expected: ivyURL.absoluteString, id: plainID)
         let plainAnswer = candidates.compactMap { IvyAnswer.parse($0, id: plainID) }.last
         precondition(plainAnswer?.reply == "Doing well!" && plainAnswer?.steps.isEmpty == true)

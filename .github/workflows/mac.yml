@@ -18,7 +18,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/relay17 /tmp/relay-stage
-          git archive cabc3c1 | tar -x -C /tmp/relay17
+          git archive cab8e5d | tar -x -C /tmp/relay17
           bash /tmp/relay17/Install.command
           sleep 3
           pkill -x Relay || true
