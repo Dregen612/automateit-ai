@@ -126,6 +126,7 @@ final class AnswerColumn: NSView {
 }
 
 struct Service {
+    let storageKey: String
     let name: String
     let url: URL
     let color: NSColor
@@ -289,7 +290,9 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         recipient.state = service.url.host == "web.telegram.org" ? .off : .on
         recipient.font = .systemFont(ofSize: 13, weight: .semibold)
         recipient.contentTintColor = service.color
-        recipient.toolTip = "Include this pane when sharing a draft"
+        let identity = service.url.host == "web.telegram.org" ? "Ivy · Hermes multi-model commander on Telegram" : service.name + " · " + service.storageKey
+        recipient.toolTip = identity + "\nInclude this pane when sharing a draft"
+        recipient.setAccessibilityLabel(identity)
         recipient.setContentHuggingPriority(.required, for: .horizontal)
         address.textColor = .secondaryLabelColor
         address.font = .systemFont(ofSize: 11)
@@ -565,7 +568,7 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         if let capture { return "desktop/" + capture.identity.uuidString }
         return projectURL.absoluteString
     }
-    var syncLabel: String { desktopSource ?? service.name }
+    var syncLabel: String { desktopSource.map { service.name + " · " + $0 } ?? service.name }
     func userActivity() async throws -> Double {
         if let capture {
             guard let pid = capture.target?.owningApplication?.processID,
@@ -666,7 +669,7 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
             showDesktopMessage("Copy a passage first", "Copy the answer in the original desktop app, then pin it here."); return
         }
         let alert = NSAlert()
-        alert.messageText = "Pin clipboard text from " + (desktopSource ?? service.name) + "?"
+        alert.messageText = "Pin clipboard text from " + syncLabel + "?"
         alert.informativeText = String(text.prefix(400))
         alert.addButton(withTitle: "Pin passage")
         alert.addButton(withTitle: "Cancel")
@@ -755,7 +758,7 @@ final class Hub: NSObject, NSApplicationDelegate {
             .appendingPathComponent("Relay Workspace/Project Library.json")
     }
     func pinAnswer(_ quote: String, from pane: ChatPane) {
-        let source = pane.desktopSource ?? pane.service.name
+        let source = pane.syncLabel
         let link = pane.isDesktop ? nil : pane.projectURL.absoluteString
         do {
             var library = try ProjectLibrary.load(from: libraryURL)
@@ -834,8 +837,8 @@ final class Hub: NSObject, NSApplicationDelegate {
         guard let step = enter("What should you do first when you return?", button: "Save checkpoint") else { return }
         let web = panes.filter { !$0.isDesktop }
         let checkpoint = Checkpoint(project: currentProject, nextStep: step, draft: draft.stringValue,
-            recipients: panes.filter { $0.recipient.state == .on }.map { $0.service.name },
-            pages: Dictionary(uniqueKeysWithValues: web.map { ($0.service.name, $0.projectURL.absoluteString) }), saved: Date())
+            recipients: panes.filter { $0.recipient.state == .on }.map { $0.service.storageKey },
+            pages: Dictionary(uniqueKeysWithValues: web.map { ($0.service.storageKey, $0.projectURL.absoluteString) }), saved: Date())
         do {
             var library = try ProjectLibrary.load(from: libraryURL)
             library.checkpoints.append(checkpoint)
@@ -861,8 +864,8 @@ final class Hub: NSObject, NSApplicationDelegate {
             layoutPanes(nil)
             currentProject = item.project
             for pane in panes {
-                if let url = item.pages[pane.service.name] { pane.restoreProjectURL(url) }
-                pane.recipient.state = item.recipients.contains(pane.service.name) ? .on : .off
+                if let url = item.pages[pane.service.storageKey] { pane.restoreProjectURL(url) }
+                pane.recipient.state = item.recipients.contains(pane.service.storageKey) ? .on : .off
             }
             resetQueue()
             draft.stringValue = item.draft
@@ -979,7 +982,7 @@ final class Hub: NSObject, NSApplicationDelegate {
     }
     @objc func updateProject() {
         guard let name = currentProject else { return }
-        projects[name] = Dictionary(uniqueKeysWithValues: panes.map { ($0.service.name, $0.projectURL.absoluteString) })
+        projects[name] = Dictionary(uniqueKeysWithValues: panes.map { ($0.service.storageKey, $0.projectURL.absoluteString) })
         window.title = "Relay Workspace — " + name
     }
     @objc func openProject(_ item: NSMenuItem) {
@@ -988,7 +991,7 @@ final class Hub: NSObject, NSApplicationDelegate {
         currentProject = name
         window.title = "Relay Workspace — " + name
         layoutPanes(nil)
-        for pane in panes { pane.restoreProjectURL(saved[pane.service.name]) }
+        for pane in panes { pane.restoreProjectURL(saved[pane.service.storageKey]) }
         if vault != nil || UserDefaults.standard.url(forKey: "lastRelayNotes") != nil { resumeProject() }
     }
     func pass(_ quote: String, from source: ChatPane) {
@@ -1086,7 +1089,7 @@ final class Hub: NSObject, NSApplicationDelegate {
                     guard source == pane.projectURL.absoluteString, project == projectLabel else { return }
                     var changes: [String] = []
                     for message in messages {
-                        let key = project + source + pane.service.name + "\n" + message
+                        let key = project + source + pane.service.storageKey + "\n" + message
                         let digest = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
                         if !seen.contains(digest) && !ids.contains(digest) {
                             ids.append(digest)
@@ -1328,7 +1331,7 @@ final class Hub: NSObject, NSApplicationDelegate {
             from.state = i == 3 ? .off : .on
             to.isEnabled = !pane.isDesktop
             to.state = i != 3 && !pane.isDesktop ? .on : .off
-            let label = NSTextField(labelWithString: pane.service.name + (pane.isDesktop ? " · " + pane.syncLabel : ""))
+            let label = NSTextField(labelWithString: pane.syncLabel)
             label.widthAnchor.constraint(equalToConstant: 165).isActive = true
             rows.addArrangedSubview(NSStackView(views: [label, from, to]))
             sources.append(from); recipients.append(to)
@@ -1894,10 +1897,10 @@ final class Hub: NSObject, NSApplicationDelegate {
         help.submenu = NSMenu(title: "Help")
         help.submenu?.addItem(withTitle: "Relay Visual Guide", action: #selector(showGuide), keyEquivalent: "?").target = self
         NSApp.mainMenu = menu
-        let definitions: [(String,String,NSColor)] = [("Claude","https://claude.ai/",.systemOrange),
-            ("ChatGPT","https://chatgpt.com/",.systemGreen),("Grok","https://grok.com/",.systemPurple),
-            ("Ivy · Telegram","https://web.telegram.org/a/",.systemBlue)]
-        panes = definitions.map { name, url, color in ChatPane(Service(name: name, url: URL(string: url)!, color: color)) }
+        let definitions: [(String,String,String,NSColor)] = [("Claude","Claude","https://claude.ai/",.systemOrange),
+            ("ChatGPT","CA$H","https://chatgpt.com/",.systemGreen),("Grok","Titan","https://grok.com/",.systemPurple),
+            ("Ivy · Telegram","Ivy","https://web.telegram.org/a/",.systemBlue)]
+        panes = definitions.map { key, name, url, color in ChatPane(Service(storageKey: key, name: name, url: URL(string: url)!, color: color)) }
         for pane in panes {
             pane.onPass = { [weak self, weak pane] quote in
                 if let pane { self?.pass(quote, from: pane) }

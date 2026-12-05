@@ -39,7 +39,7 @@ jobs:
           /tmp/library-check
       - name: Check WebKit microphone API and voice permission declarations
         run: |
-          bundle="$HOME/Applications/Relay Workspace 15.app"
+          bundle="$HOME/Applications/Relay Workspace 16.app"
           test -n "$(/usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "$bundle/Contents/Info.plist")"
           test -n "$(/usr/libexec/PlistBuddy -c 'Print :NSSpeechRecognitionUsageDescription' "$bundle/Contents/Info.plist")"
           cp verify-mic.swift.fixture /tmp/voice-check.swift
@@ -47,7 +47,7 @@ jobs:
       - name: Package tested application
         run: |
           uname -m
-          ditto -c -k --sequesterRsrc --keepParent "$HOME/Applications/Relay Workspace 15.app" Relay-Mac.zip
+          ditto -c -k --sequesterRsrc --keepParent "$HOME/Applications/Relay Workspace 16.app" Relay-Mac.zip
       - uses: actions/upload-artifact@v4
         with:
           name: relay-${{ matrix.os }}
