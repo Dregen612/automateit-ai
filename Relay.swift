@@ -711,7 +711,7 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
             'chatgpt.com':['#prompt-textarea','button[data-testid="send-button"], button#composer-submit-button[aria-label*="Send"]'],
             'claude.ai':['div[contenteditable="true"].ProseMirror','button[aria-label="Send message"], button[data-testid="send-button"]'],
             'grok.com':['textarea[placeholder], div.tiptap[contenteditable="true"]','button[aria-label="Submit"], button[aria-label="Send"]'],
-            'web.telegram.org':['.input-message-input[contenteditable="true"], #editable-message-text','button.send, button.btn-send, button[aria-label="Send Message"]']
+            'web.telegram.org':['.input-message-input[contenteditable="true"], #editable-message-text','button.send, .btn-send.send, button[aria-label="Send Message" i]']
         };
         const pair = selectors[host];
         const visible = el => el.getClientRects().length > 0;
@@ -721,7 +721,8 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         const value = () => (field.value ?? field.innerText ?? '').trim();
         const existingText = field.value ?? field.textContent ?? '';
         if (value() || (assignment && existingText.length)) return "Existing draft preserved; skipped.";
-        const composer = (telegram && field.closest('.MessageInput, .middle-column-footer, .chat-input')) || field.closest('form') || field.parentElement?.parentElement || field;
+        const composer = (telegram && (field.closest('.composer-wrapper')?.parentElement ||
+            field.closest('.chat-input, .middle-column-footer, .MessageInput'))) || field.closest('form') || field.parentElement?.parentElement || field;
         const hasAttachment = () => !!composer.querySelector('[data-testid*="attachment"], button[aria-label*="Remove file" i], button[aria-label*="Remove attachment" i], button[aria-label*="Remove image" i], img[src^="blob:"]');
         if ((live || assignment) && hasAttachment()) return "Existing attachment preserved; skipped.";
         if ((live || assignment) && document.querySelector('button[data-testid="stop-button"],button[aria-label="Stop generating" i],button[aria-label="Stop response" i]')) return "Chat is still answering; skipped.";
@@ -742,7 +743,19 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         if (!document.execCommand('insertText', false, question)) return "Paste the shared draft manually.";
         await new Promise(resolve => setTimeout(resolve, 220));
         if (!valid() || value() !== question.trim()) return "Review the draft in this pane.";
-        const buttons = Array.from(document.querySelectorAll(pair[1])).filter(el => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+        const sendButtons = () => Array.from((telegram ? composer : document).querySelectorAll(pair[1])).filter(el =>
+            visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true' &&
+            (!telegram || !el.matches('.record,.record-video,.edit,.schedule,.forward,.stop,.paid,.has-paid-stars,.not-ready')));
+        let buttons = sendButtons();
+        if (telegram) {
+            // Telegram can leave its record button active until its composer processes the input event.
+            for (let i = 0; i < 24 && !buttons.length; i++) {
+                await new Promise(resolve => setTimeout(resolve, 100));
+                if (!valid() || !field.isConnected || value() !== question.trim() || hasAttachment())
+                    return "Composer changed. Inspect the draft.";
+                buttons = sendButtons();
+            }
+        }
         if (buttons.length !== 1) return "Draft ready; click Send in this pane.";
         if (assignment) {
             if (!valid() || !field.isConnected || hasAttachment() || !composer.contains(buttons[0]))
@@ -1725,7 +1738,11 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
                 guard delivery.hasPrefix("Sent ·") || delivery.hasPrefix("Unconfirmed ·") || delivery.hasPrefix("Draft ready;") else {
                     endIvyLive(); ivyStatus.stringValue = delivery; return
                 }
-                ivyStatus.stringValue = delivery + " Waiting for Ivy…"
+                if delivery.hasPrefix("Draft ready;") {
+                    ivyStatus.stringValue = "Telegram kept the question in its typing box. Relay couldn’t identify one active send button."
+                } else {
+                    ivyStatus.stringValue = delivery + " Waiting for Ivy…"
+                }
                 for _ in 0..<120 {
                     try await Task.sleep(nanoseconds: 750_000_000)
                     guard ivySession == id, currentProject == project, ivyChat == url else { break }
@@ -1749,7 +1766,10 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
                         return
                     }
                 }
-                if ivySession == id { endIvyLive(); ivyStatus.stringValue = "No linked reply. Inspect Ivy’s Telegram chat before asking again." }
+                if ivySession == id {
+                    endIvyLive()
+                    ivyStatus.stringValue = delivery.hasPrefix("Draft ready;") ? "Automatic sending was unavailable. Inspect the Telegram draft before retrying." : "No linked reply. Inspect Ivy’s Telegram chat before asking again."
+                }
             } catch {
                 if ivySession == id { endIvyLive(); ivyStatus.stringValue = "Connection interrupted. Check Ivy’s chat for the request." }
             }
@@ -1869,7 +1889,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
             ivyRequest.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -40).isActive = true
             ivyTalk.title = "Talk to Ivy"
             ivyTalk.target = self
-            ivyTalk.action = #selector(toggleIvyMic)
+            ivyTalk.action = #selector(startIvyTalk)
             ivyTalk.bezelStyle = .rounded
             speaker.delegate = self
             updateIvyLiveTitle()
@@ -1941,6 +1961,13 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
         endIvyLive()
         ivySession = nil; ivyJob?.cancel(); ivyJob = nil
         ivyAsk.isEnabled = true; ivyTalk.isEnabled = true
+    }
+    @objc private func startIvyTalk() {
+        if ivyChat != nil && !liveIvy && !ivyMic && speakingTurn == nil {
+            toggleIvyLive()
+        } else {
+            toggleIvyMic()
+        }
     }
     @objc private func toggleIvyMic() {
         if speakingTurn != nil {

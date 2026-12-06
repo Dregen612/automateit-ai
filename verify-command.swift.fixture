@@ -210,7 +210,9 @@ extension Hub {
         precondition(pulseMenu.items.contains { $0.title == "Sharing off" })
         let ivyURL = URL(string:"https://web.telegram.org/a/#123")!
         ivy.browser.loadSimulatedRequest(URLRequest(url:ivyURL), responseHTML: """
-            <form><div class="input-message-input" contenteditable="true"></div><button class="send" type="button" onclick="record()">Send</button></form>
+            <section><div class="composer-wrapper"><div class="MessageInput"><div class="input-message-input" contenteditable="true" oninput="setTimeout(() => document.querySelector('.main-button').className='main-button send',650)"></div></div></div>
+            <button class="main-button record" type="button" onclick="record()">Action</button></section>
+            <aside><button class="send" onclick="throw Error('Wrong composer')">Other chat</button></aside>
             <script>function record(){
             const f=document.querySelector('[contenteditable]'), text=f.innerText.trim();
             const id=text.match(/Relay voice request ([A-F0-9-]+)/i)[1];f.innerText='';
@@ -231,10 +233,10 @@ extension Hub {
         precondition(!ivy.connectPrivateChat(URL(string:"https://web.telegram.org/a/#124")!))
         precondition(ivy.connectPrivateChat(ivyURL) && ivyChat == ivyURL.absoluteString)
         openIvyVoicePanel()
-        ivyRequest.stringValue = "Review the plan"
-        updateIvyLiveTitle()
-        precondition(liveIvyButton.title == "Send & go live")
-        liveIvyButton.performClick(nil)
+        ivyTalk.performClick(nil)
+        precondition(liveIvy && ivyMic && dictationID != nil)
+        transcript = "Review the plan"
+        finishVoice(dictationID!)
         precondition(liveIvy && ivyJob != nil && dictationID == nil)
         for _ in 0..<140 where ivyJob != nil { try await Task.sleep(nanoseconds:100_000_000) }
         precondition(ivyStatus.stringValue == "I can draft that." && proposed.count == 1 && planButton.isEnabled, "Ivy: " + ivyStatus.stringValue)
