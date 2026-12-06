@@ -685,7 +685,7 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         browser.callAsyncJavaScript("globalThis.relayLiveToken = token", arguments: ["token": token], in: nil, in: .defaultClient) { _ in }
     }
     var onSubmitActivity: ((Bool) -> Void)?
-    func submit(_ question: String, expected: String, image: String? = nil, token: String = "", command: Bool = false) async throws -> String {
+    func submit(_ question: String, expected: String, image: String? = nil, token: String = "", command: Bool = false, ivyVoice: Bool = false) async throws -> String {
         guard !isDesktop else { return "Use Copy draft & focus to paste in the desktop app." }
         guard popups.isEmpty else { return "Close the sign-in pop-up first." }
         let script = #"""
@@ -711,7 +711,7 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
             'chatgpt.com':['#prompt-textarea','button[data-testid="send-button"], button#composer-submit-button[aria-label*="Send"]'],
             'claude.ai':['div[contenteditable="true"].ProseMirror','button[aria-label="Send message"], button[data-testid="send-button"]'],
             'grok.com':['textarea[placeholder], div.tiptap[contenteditable="true"]','button[aria-label="Submit"], button[aria-label="Send"]'],
-            'web.telegram.org':['.input-message-input[contenteditable="true"], #editable-message-text','button.send, .btn-send.send, button[aria-label="Send Message" i]']
+            'web.telegram.org':['.input-message-input[contenteditable="true"], #editable-message-text[contenteditable="true"], [data-testid="message-input"][contenteditable="true"]','button.send, .btn-send.send, button[aria-label="Send Message" i]']
         };
         const pair = selectors[host];
         const visible = el => el.getClientRects().length > 0;
@@ -719,8 +719,16 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         if (editors.length !== 1) return "Open the conversation and use the shared draft.";
         const field = editors[0];
         const value = () => (field.value ?? field.innerText ?? '').trim();
+        const voiceTurn = telegram && assignment && ivyVoice;
+        // Rich Telegram editors render adjacent paragraph nodes with an extra newline.
+        const comparable = text => voiceTurn ? text.replace(/\r\n?/g,'\n').replace(/\n+/g,'\n').replace(/\u00a0/g,' ').trim() : text.trim();
+        const matchesQuestion = text => comparable(text) === comparable(question);
+        const previousTurn = voiceTurn && value().match(/^Relay voice request ([A-F0-9-]{36})\./i);
+        const currentTurn = voiceTurn && question.match(/^Relay voice request ([A-F0-9-]{36})\./i);
+        const sameUnsentTurn = previousTurn && currentTurn &&
+            matchesQuestion(value().split(previousTurn[1]).join(currentTurn[1]));
         const existingText = field.value ?? field.textContent ?? '';
-        if (value() || (assignment && existingText.length)) return "Existing draft preserved; skipped.";
+        if (!sameUnsentTurn && (value() || (assignment && existingText.length))) return "Existing draft preserved; skipped.";
         const composer = (telegram && (field.closest('.composer-wrapper')?.parentElement ||
             field.closest('.chat-input, .middle-column-footer, .MessageInput'))) || field.closest('form') || field.parentElement?.parentElement || field;
         const hasAttachment = () => !!composer.querySelector('[data-testid*="attachment"], button[aria-label*="Remove file" i], button[aria-label*="Remove attachment" i], button[aria-label*="Remove image" i], img[src^="blob:"]');
@@ -739,10 +747,18 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         }
         field.focus();
         if (assignment && (!valid() || !field.isConnected || document.activeElement !== field || hasAttachment() ||
-            (field.value ?? field.textContent ?? '').length)) return "Composer changed. Inspect the thread.";
+            (!sameUnsentTurn && (field.value ?? field.textContent ?? '').length))) return "Composer changed. Inspect the thread.";
+        if (sameUnsentTurn) {
+            if (!matchesQuestion(value().split(previousTurn[1]).join(currentTurn[1]))) return "Existing draft changed; skipped.";
+            const range = document.createRange();
+            range.selectNodeContents(field);
+            const selection = window.getSelection();
+            selection.removeAllRanges();
+            selection.addRange(range);
+        }
         if (!document.execCommand('insertText', false, question)) return "Paste the shared draft manually.";
         await new Promise(resolve => setTimeout(resolve, 220));
-        if (!valid() || value() !== question.trim()) return "Review the draft in this pane.";
+        if (!valid() || !matchesQuestion(value())) return "Review the draft in this pane.";
         const sendButtons = () => Array.from((telegram ? composer : document).querySelectorAll(pair[1])).filter(el =>
             visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true' &&
             (!telegram || !el.matches('.record,.record-video,.edit,.schedule,.forward,.stop,.paid,.has-paid-stars,.not-ready')));
@@ -751,7 +767,7 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
             // Telegram can leave its record button active until its composer processes the input event.
             for (let i = 0; i < 24 && !buttons.length; i++) {
                 await new Promise(resolve => setTimeout(resolve, 100));
-                if (!valid() || !field.isConnected || value() !== question.trim() || hasAttachment())
+                if (!valid() || !field.isConnected || !matchesQuestion(value()) || hasAttachment())
                     return "Composer changed. Inspect the draft.";
                 buttons = sendButtons();
             }
@@ -768,7 +784,7 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
             };
             const matching = () => [...document.querySelectorAll(outgoing[host])].filter(node =>
                 !node.closest('form,aside,nav,[contenteditable=true]') &&
-                node.innerText.trim() === question.trim());
+                matchesQuestion(node.innerText));
             const before = new Set(matching());
             const idOf = node => {
                 const parent = node.closest('[data-message-id],[data-mid],[data-msg-id]');
@@ -791,7 +807,7 @@ final class ChatPane: NSView, WKNavigationDelegate, WKUIDelegate {
         """#
         onSubmitActivity?(true)
         defer { onSubmitActivity?(false) }
-        let result = try await scriptResult(script, arguments: ["question": question, "expected": expected, "imageData": image ?? "", "token": token, "command": command,
+        let result = try await scriptResult(script, arguments: ["question": question, "expected": expected, "imageData": image ?? "", "token": token, "command": command, "ivyVoice": ivyVoice,
             "host": service.url.host ?? "", "pinned": UserDefaults.standard.url(forKey: startKey)?.absoluteString ?? ""])
         return result as? String ?? "Check this pane."
     }
@@ -1732,7 +1748,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, AVSpeechSynthe
                 if ivySession == id { ivyJob = nil; ivyAsk.isEnabled = true; ivyTalk.isEnabled = true }
             }
             do {
-                let delivery = try await panes[3].submit(prompt, expected: url, command: true)
+                let delivery = try await panes[3].submit(prompt, expected: url, command: true, ivyVoice: true)
                 guard ivySession == id else { return }
                 guard currentProject == project, ivyChat == url else { endIvyLive(); ivyStatus.stringValue = "Ivy’s chat changed."; return }
                 guard delivery.hasPrefix("Sent ·") || delivery.hasPrefix("Unconfirmed ·") || delivery.hasPrefix("Draft ready;") else {

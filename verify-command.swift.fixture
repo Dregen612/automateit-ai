@@ -210,10 +210,14 @@ extension Hub {
         precondition(pulseMenu.items.contains { $0.title == "Sharing off" })
         let ivyURL = URL(string:"https://web.telegram.org/a/#123")!
         ivy.browser.loadSimulatedRequest(URLRequest(url:ivyURL), responseHTML: """
-            <section><div class="composer-wrapper"><div class="MessageInput"><div class="input-message-input" contenteditable="true" oninput="setTimeout(() => document.querySelector('.main-button').className='main-button send',650)"></div></div></div>
+            <section><div class="composer-wrapper"><div class="MessageInput"><div data-testid="message-input" contenteditable="true" oninput="formatParagraphs(this);setTimeout(() => document.querySelector('.main-button').className='main-button send',650)"></div></div></div>
             <button class="main-button record" type="button" onclick="record()">Action</button></section>
             <aside><button class="send" onclick="throw Error('Wrong composer')">Other chat</button></aside>
-            <script>function record(){
+            <script>function formatParagraphs(field){setTimeout(()=>{
+                const text=field.innerText.trim(), parts=text.split(/\\n+/);
+                field.replaceChildren(...parts.map(line=>{const p=document.createElement('p');p.textContent=line;return p}))
+            },20)}
+            function record(){
             const f=document.querySelector('[contenteditable]'), text=f.innerText.trim();
             const id=text.match(/Relay voice request ([A-F0-9-]+)/i)[1];f.innerText='';
             function bubble(own,value){const m=document.createElement('div'),body=document.createElement('div');m.className='Message '+own;body.className='text-content';body.innerText=value;m.append(body);document.body.append(m)}
